@@ -105,6 +105,7 @@ class Stage2Scorer:
 
 def main():
     args = parse_args()
+    _saved_argv = list(sys.argv)
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -126,6 +127,10 @@ def main():
     print(f"[stage2_eval] horizon={horizon} episodes={episodes} force_lid_open={force_lid_open}")
 
     # ---- launch the app + build the env through the project's own factory ----
+    # NOTE: env_server builds its config via make_env_cfg(), which registers the gym
+    # task and compiles the scene. Hand-rolling a DotDict here yields cfg.scene=None
+    # and ManagerBasedRLEnv then fails on cfg.scene.num_envs. Reuse the same path.
+    import gymnasium as gym  # noqa: F401  (registers gym envs on import)
     from isaaclab.app import AppLauncher
 
     launcher = AppLauncher(argparse.Namespace(
@@ -142,8 +147,30 @@ def main():
 
     CompatibilityLayer(backend=env_cfg.get("physics_backend")).enable()
 
+    # env_server's helpers read a module-level ``args_cli``; provide the bits they use.
+    # It also parses sys.argv at import time, so neutralise argv first.
+    sys.argv = [sys.argv[0]]
+    from robofinals.applications.eval.entrypoints import env_server as _es
+
+    sys.argv = _saved_argv
+
+    _es.args_cli = argparse.Namespace(
+        headless=args.headless,
+        enable_rtsp=False,
+        eval_env_config=None,
+        rtsp_camera_name=None,
+        rtsp_width=None,
+        rtsp_height=None,
+        rtsp_base_port=None,
+        rtsp_mount_prefix=None,
+        rtsp_advertise_host=None,
+        rtsp_max_streams=None,
+        rtsp_bitrate=None,
+        anim_recording_enabled=False,
+    )
+    _es.app_launcher = launcher
+
     from robofinals.distributed.restful import DotDict
-    from robofinals.core.runtime.isaac import lifecycle_env_from_config
 
     cfg_obj = DotDict(env_cfg)
     defaults = {
@@ -154,19 +181,20 @@ def main():
         "physics_backend": None, "seed": 42, "sources": None, "object_projects": None,
         "execute_mode": "eval", "replay_cfgs": {"add_camera_to_observation": True},
         "enable_full_local_scene": False, "enable_cameras": args.enable_cameras,
-        "rl": None,
+        "rl": None, "init_robot_base_pos": None, "init_robot_base_ori": None,
     }
     for k, v in defaults.items():
         cfg_obj.setdefault(k, v)
 
-    from robofinals.utils.place_utils.env_utils import warmup_rendering
+    from robofinals.core.runtime.isaac import lifecycle_env_from_config
 
-    task_name = cfg_obj["task"]
+    task_name, compiled_cfg = _es.make_env_cfg(cfg_obj)
+
     env = lifecycle_env_from_config(
-        cfg_obj,
+        compiled_cfg,
         env_name=task_name,
         application="eval",
-        task_name=task_name,
+        task_name=cfg_obj["task"],
         robot_name=cfg_obj["robot"],
         scene_name=cfg_obj["layout"],
         execute_mode="EVAL",
@@ -175,7 +203,30 @@ def main():
 
     task = getattr(env, "task", None) or getattr(getattr(env, "unwrapped", None), "task", None)
     if task is None:
-        raise RuntimeError("could not locate the ChamberServiceTask instance on the env")
+        # The success term owns the ChamberServiceTask instance in this codebase.
+        for holder_name in ("unwrapped", ""):
+            holder = getattr(env, holder_name) if holder_name else env
+            if holder is None:
+                continue
+            tm = getattr(holder, "termination_manager", None)
+            for term_name in list(getattr(tm, "active_terms", []) or []):
+                if "success" in str(term_name).lower():
+                    cand = tm.get_term(term_name)
+                    if cand is not None:
+                        task = cand
+                        print(f"[stage2_eval] task resolved via termination term {term_name!r}")
+                        break
+            if task is not None:
+                break
+    if task is None:
+        # Last resort: dump what we do have so the failure is diagnosable.
+        u = getattr(env, "unwrapped", env)
+        tm = getattr(u, "termination_manager", None)
+        raise RuntimeError(
+            "could not locate the ChamberServiceTask instance on the env; "
+            f"env={type(env).__name__} unwrapped={type(u).__name__} "
+            f"active_terms={list(getattr(tm, 'active_terms', []) or [])}"
+        )
     scorer = Stage2Scorer(task, env)
 
     # ---- load the fine-tuned GR00T policy -----------------------------------
