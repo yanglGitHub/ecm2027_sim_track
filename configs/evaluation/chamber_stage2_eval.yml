@@ -1,0 +1,33 @@
+# Stage-2 closed-loop evaluation config (ECM2027 ChamberServiceTask subtask).
+#
+# Evaluates the "extract the old part and put it in the box" subtask only.
+# The chamber lid is forced open at reset because the fine-tuned policy was trained
+# on clips that start *after* the lid was opened (start_mode = cmd_close).
+
+policy_name: stage2_gr00t_policy:Stage2Gr00tPolicy
+checkpoint: /训练数据/gr00t_galbot/outputs/run_step2_3000_fix/checkpoint-3000
+
+instruction: "Pick up the white disk from the chamber and place it on the side table."
+
+test_num: 5          # episodes to run
+horizon: 300         # max steps per episode (50 Hz control -> 6 s)
+lid_open_at_reset: true
+
+env_cfg:
+  task: ChamberServiceTask
+  scene_backend: local
+  task_backend: local
+  robot: Galbot-Mobile
+  layout: robofinals/data/assets/Scene/scene04_1.usd
+  enable_full_local_scene: true
+  physics_backend: physx
+  device: cuda:0
+  num_envs: 1
+  enable_cameras: true
+  rl: null
+  sources: []
+  object_projects: []
+  # AGENTS.md: the base must start at the demonstration pose or the chamber is
+  # out of reach (1.57 m away from the default spawn).
+  init_robot_base_pos: [0.40, -0.85, 0.0]
+  init_robot_base_ori: [0.0, 0.0, 1.5708]   # yaw 90 deg
