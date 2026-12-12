@@ -1,153 +1,399 @@
 """GR00T N1.7 policy adapter for the stage-2 closed-loop evaluation.
 
-Wraps ``Gr00tPolicy`` from the Isaac-GR00T checkout and maps the Isaac Lab
-observation dict onto the 20-D state / 3-camera / language input the fine-tuned
-model expects.
+Wraps ``Gr00tPolicy`` from Isaac-GR00T and bridges the Isaac Lab Galbot-Mobile
+observation/action contracts to the fine-tuned 20-D state / 24-D action model:
 
-Observation contract (must match how the dataset was built):
+Training observation contract (from ``merged_v30_to_v21.py`` where ``state[t] = action[t-1, :20]``):
+    state (20)   = left_arm_tcp_in_root (xyz + row0 + row1, 9)
+                 | right_arm_tcp_in_root (xyz + row0 + row1, 9)
+                 | left_gripper_pos (1) | right_gripper_pos (1)
+                   where R_tcp_root = R_root^T @ R_eef_w (ee_frame/DiffIK convention, no RX180)
+    video        = head_camera, left_wrist_camera, right_wrist_camera (uint8, (1,1,H,W,3))
+    language     = task instruction string
 
-    state  (20)  = left_arm xyz+rot6d (9) | right_arm xyz+rot6d (9)
-                   | left_hand (1) | right_hand (1)
-    action (24)  = left_arm (9) | right_arm (9) | left_hand (1) | right_hand (1)
-                   | wheels (4)
-    video        = head / left wrist / right wrist RGB
-    language     = "Pick up the white disk from the chamber and place it on the side table."
+Training action contract (30 Hz):
+    action (24)  = left_arm (9: xyz + row0 + row1 in root frame)
+                 | right_arm (9: xyz + row0 + row1 in root frame)
+                 | left_hand (1: 0=open, 1.703=close)
+                 | right_hand (1: 0=open, 1.703=close)
+                 | wheels (4: [w1, w2, w3, w4])
+
+Simulator action contract (``Galbot-Mobile`` at env step_dt, typically 50 Hz):
+    action (19)  = left_arm_action (7: root xyz + quat xyzw)
+                 | right_arm_action (7: root xyz + quat xyzw)
+                 | left_hand_action (1: BinaryJointPositionAction, <0 close / >=0 open)
+                 | right_hand_action (1: BinaryJointPositionAction, <0 close / >=0 open)
+                 | base_velocity_action (3: [vx, vy, wz] in body frame)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation, Slerp
+
+# Source-tree IsaacLab 3+ stores runtime quats in (x, y, z, w); prevent wxyz misdetection.
+os.environ.setdefault("LW_SIM_QUAT_LAYOUT", "xyzw")
 
 from policy.base import BasePolicy
+from robofinals.utils.isaac_data_compat import as_torch, sim_quat_raw_to_xyzw_np
 
-# Isaac-GR00T is a separate checkout on the evaluation box.
-_GR00T_ROOTS = [
-    "/训练数据/gr00t_galbot/Isaac-GR00T-main",
-]
-for _root in _GR00T_ROOTS:
-    if os.path.isdir(_root) and _root not in sys.path:
-        sys.path.insert(0, _root)
-
-# Camera key -> modality key used by galbot_config.py
-CAMERA_MAP = {
-    "head_camera": "first_person_camera",
-    "left_wrist_camera": "left_hand_camera",
-    "right_wrist_camera": "right_hand_camera",
+# GR00T modality key -> candidate Isaac Lab obs keys (in priority order)
+CAMERA_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "head_camera": ("first_person_camera", "first_person_camera_rgb", "head_camera"),
+    "left_wrist_camera": ("left_hand_camera", "left_hand_camera_rgb", "left_wrist_camera"),
+    "right_wrist_camera": ("right_hand_camera", "right_hand_camera_rgb", "right_wrist_camera"),
 }
+
+
+def _resolve_groot_roots(usr_args: dict[str, Any]) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    workspace_root = repo_root.parent
+    candidates = [
+        usr_args.get("gr00t_repo"),
+        os.environ.get("GROOT_REPO"),
+        "/训练数据/gr00t_galbot/Isaac-GR00T-main",
+        str(workspace_root / "_gr00t_src" / "repo" / "Isaac-GR00T-main"),
+        r"D:\model\fabPM\_gr00t_src\repo\Isaac-GR00T-main",
+    ]
+    for cand in candidates:
+        if cand and os.path.isdir(cand) and cand not in sys.path:
+            sys.path.insert(0, cand)
+
+
+def rot6d_rows_to_quat_xyzw(rot6d: np.ndarray) -> np.ndarray:
+    """Invert ``gr00t_convert_galbot_to_v2`` (row0, row1) 6D rotation to ``xyzw`` quaternions."""
+    arr = np.asarray(rot6d, dtype=np.float64)
+    single = arr.ndim == 1
+    if single:
+        arr = arr[None, :]
+    r0 = arr[:, 0:3].copy()
+    r1 = arr[:, 3:6].copy()
+    r0 /= np.maximum(np.linalg.norm(r0, axis=-1, keepdims=True), 1e-8)
+    r1 = r1 - np.sum(r0 * r1, axis=-1, keepdims=True) * r0
+    r1 /= np.maximum(np.linalg.norm(r1, axis=-1, keepdims=True), 1e-8)
+    r2 = np.cross(r0, r1)
+    mats = np.stack([r0, r1, r2], axis=1)  # rows = r0, r1, r2
+    quats = Rotation.from_matrix(mats).as_quat().astype(np.float32)
+    return quats[0] if single else quats
+
+
+def wheels4_to_body_vel3(wheels: np.ndarray) -> np.ndarray:
+    """Map 4 omni-wheel speeds ``[w1, w2, w3, w4]`` -> ``[vx, vy, wz]``."""
+    w1, w2, w3, w4 = wheels[..., 0], wheels[..., 1], wheels[..., 2], wheels[..., 3]
+    vx = (w1 + w2 + w3 + w4) / 4.0
+    vy = (-w1 + w2 + w3 - w4) / 4.0
+    wz = (-w1 + w2 - w3 + w4) / 4.0
+    return np.stack([vx, vy, wz], axis=-1).astype(np.float32)
+
+
+def resample_and_convert_chunk(
+    chunk24: np.ndarray,
+    exec_horizon_30hz: int,
+    dataset_fps: float,
+    control_freq_hz: float,
+    gripper_close_threshold: float = 0.85,
+) -> np.ndarray:
+    """Convert a (T_model, 24) 30 Hz GR00T chunk into (N_sim, 19) simulator actions."""
+    t_model = int(chunk24.shape[0])
+    exec_30 = max(1, min(int(exec_horizon_30hz), t_model))
+
+    l_xyz = chunk24[:, 0:3].astype(np.float64)
+    l_quat = rot6d_rows_to_quat_xyzw(chunk24[:, 3:9])
+    r_xyz = chunk24[:, 9:12].astype(np.float64)
+    r_quat = rot6d_rows_to_quat_xyzw(chunk24[:, 12:18])
+    l_grip = chunk24[:, 18].astype(np.float64)
+    r_grip = chunk24[:, 19].astype(np.float64)
+    vel3 = wheels4_to_body_vel3(chunk24[:, 20:24]).astype(np.float64)
+
+    if t_model > 1 and control_freq_hz > 0.0 and abs(control_freq_hz - dataset_fps) >= 0.5:
+        n_sim = max(1, int(round(exec_30 * control_freq_hz / dataset_fps)))
+        t_src = np.arange(t_model, dtype=np.float64)
+        t_qry = np.clip(
+            np.arange(n_sim, dtype=np.float64) * (dataset_fps / control_freq_hz),
+            0.0,
+            float(t_model - 1),
+        )
+        l_xyz_q = np.column_stack([np.interp(t_qry, t_src, l_xyz[:, d]) for d in range(3)])
+        r_xyz_q = np.column_stack([np.interp(t_qry, t_src, r_xyz[:, d]) for d in range(3)])
+        vel3_q = np.column_stack([np.interp(t_qry, t_src, vel3[:, d]) for d in range(3)])
+        l_quat_q = Slerp(t_src, Rotation.from_quat(l_quat))(t_qry).as_quat()
+        r_quat_q = Slerp(t_src, Rotation.from_quat(r_quat))(t_qry).as_quat()
+        nearest = np.clip(np.round(t_qry).astype(int), 0, t_model - 1)
+        l_grip_q = l_grip[nearest]
+        r_grip_q = r_grip[nearest]
+    else:
+        l_xyz_q = l_xyz[:exec_30]
+        r_xyz_q = r_xyz[:exec_30]
+        vel3_q = vel3[:exec_30]
+        l_quat_q = l_quat[:exec_30]
+        r_quat_q = r_quat[:exec_30]
+        l_grip_q = l_grip[:exec_30]
+        r_grip_q = r_grip[:exec_30]
+
+    # BinaryJointPositionAction: <0 closes gripper (1.703), >=0 opens gripper (0.0).
+    l_cmd = np.where(l_grip_q > gripper_close_threshold, -1.0, 1.0)[:, None]
+    r_cmd = np.where(r_grip_q > gripper_close_threshold, -1.0, 1.0)[:, None]
+
+    return np.concatenate(
+        [l_xyz_q, l_quat_q, r_xyz_q, r_quat_q, l_cmd, r_cmd, vel3_q],
+        axis=1,
+    ).astype(np.float32)
 
 
 class Stage2Gr00tPolicy(BasePolicy):
     """Fine-tuned GR00T policy for the stage-2 (extract old part) subtask."""
 
     def __init__(self, usr_args: dict[str, Any]):
-        self.action_horizon = int(usr_args.get("action_horizon", 16))
-        self.exec_horizon = int(usr_args.get("execution_horizon", 16))
-        self._chunk: np.ndarray | None = None
+        self.exec_horizon_30hz = int(usr_args.get("execution_horizon", 16))
+        self.dataset_fps = float(usr_args.get("dataset_fps", 30.0))
+        self.control_freq_hz = float(usr_args.get("control_freq_hz", 50.0))
+        self.gripper_close_threshold = float(usr_args.get("gripper_close_threshold", 0.85))
+        self.model_device = str(usr_args.get("device", "cuda:0"))
+        self.action_device = str(usr_args.get("action_device", "cpu"))
+        self._env: Any = None
+        self._chunk19: np.ndarray | None = None
         self._chunk_idx = 0
+        self._action_layout_checked = False
         super().__init__(usr_args)
+
+    def set_env(self, env: Any) -> None:
+        """Bind the live Isaac Lab env for robot root_pose_w lookup and dt alignment."""
+        self._env = env
+        unwrapped = getattr(env, "unwrapped", env)
+        step_dt = float(getattr(unwrapped, "step_dt", 0.0))
+        if step_dt > 0.0 and "control_freq_hz" not in self.usr_args:
+            self.control_freq_hz = 1.0 / step_dt
+        if "action_device" not in self.usr_args and hasattr(unwrapped, "device"):
+            self.action_device = str(unwrapped.device)
 
     # ---------------- required overrides ----------------
 
     def get_model(self, usr_args: dict[str, Any]) -> Any:
+        _resolve_groot_roots(usr_args)
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+
+        # Register Galbot NEW_EMBODIMENT modality before loading if provided
+        mod_cfg_path = usr_args.get("modality_config_path")
+        if mod_cfg_path and os.path.isfile(str(mod_cfg_path)):
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("galbot_config", str(mod_cfg_path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
         from gr00t.data.embodiment_tags import EmbodimentTag
         from gr00t.policy.gr00t_policy import Gr00tPolicy
 
-        ckpt = usr_args["checkpoint"]
-        device = usr_args.get("device", "cuda:0")
+        ckpt = Path(str(usr_args["checkpoint"]))
+        cfg_file = ckpt / "config.json"
+        if cfg_file.is_file():
+            cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            bb_override = usr_args.get("backbone_model_path")
+            model_name = cfg_data.get("model_name", "")
+            if bb_override and os.path.isdir(str(bb_override)):
+                pass
+            elif model_name and not os.path.isdir(model_name):
+                # Fallback to local workspace backbone when evaluating on Windows
+                local_bb = Path(__file__).resolve().parents[2] / "checkpoints" / "nvidia" / "Cosmos-Reason2-2B"
+                if local_bb.is_dir():
+                    cfg_data["model_name"] = str(local_bb)
+                    cfg_file.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+
         self.model = Gr00tPolicy(
             model_path=str(ckpt),
             embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
-            device=device,
+            device=self.model_device,
             strict=True,
         )
         self.modality = self.model.get_modality_config()
         return self.model
 
-    def get_action(self, observation: dict[str, Any] | None = None) -> np.ndarray:
-        """Return one 24-D action for the current step (re-plans every exec_horizon)."""
-        if self._chunk is None or self._chunk_idx >= self.exec_horizon:
-            self._chunk = self._infer_chunk(observation)
+    def get_action(self, observation: dict[str, Any] | None = None) -> torch.Tensor:
+        """Return one (1, 19) float32 tensor action for ``env.step()``."""
+        if self._chunk19 is None or self._chunk_idx >= len(self._chunk19):
+            self._chunk19 = self._infer_chunk19(observation)
             self._chunk_idx = 0
-        action = self._chunk[self._chunk_idx]
+        act = self._chunk19[self._chunk_idx]
         self._chunk_idx += 1
-        return np.asarray(action, dtype=np.float32)
+        return torch.from_numpy(act).to(device=self.action_device, dtype=torch.float32).unsqueeze(0)
+
+    def compute_hold_action(self, observation: dict[str, Any]) -> torch.Tensor:
+        """Build a (1, 19) hold-current-TCP action (grippers open, base still) for reset settle."""
+        root_pos, r_root, eef_pos, r_eef = self._extract_frames(observation)
+        left_xyz = r_root.T @ (eef_pos[0] - root_pos)
+        right_xyz = r_root.T @ (eef_pos[1] - root_pos)
+        # Note: env DifferentialIK expects link7/TCP orientation in root frame (WITHOUT RX180)
+        left_quat = Rotation.from_matrix(r_root.T @ r_eef[0]).as_quat().astype(np.float32)
+        right_quat = Rotation.from_matrix(r_root.T @ r_eef[1]).as_quat().astype(np.float32)
+        hold = np.concatenate(
+            [
+                left_xyz.astype(np.float32),
+                left_quat,
+                right_xyz.astype(np.float32),
+                right_quat,
+                np.array([1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            ]
+        )
+        return torch.from_numpy(hold).to(device=self.action_device, dtype=torch.float32).unsqueeze(0)
 
     def eval(self, task_env, observation, usr_args, video_writer) -> bool:
         raise NotImplementedError("use the stage2_eval entrypoint, not the six-stage one")
 
     def reset_model(self) -> None:
-        self._chunk = None
+        self._chunk19 = None
         self._chunk_idx = 0
 
     # ---------------- internals ----------------
 
-    def _infer_chunk(self, observation: dict[str, Any]) -> np.ndarray:
-        """Build the GR00T observation and run one forward pass."""
+    def _check_action_layout(self) -> None:
+        if self._action_layout_checked or self._env is None:
+            return
+        unwrapped = getattr(self._env, "unwrapped", self._env)
+        am = getattr(unwrapped, "action_manager", None)
+        if am is not None:
+            terms = list(getattr(am, "active_terms", []) or [])
+            total_dim = int(getattr(am, "total_action_dim", 0))
+            expected = [
+                "left_arm_action",
+                "right_arm_action",
+                "left_hand_action",
+                "right_hand_action",
+                "base_velocity_action",
+            ]
+            if terms != expected or total_dim != 19:
+                raise RuntimeError(
+                    f"Unexpected Galbot-Mobile action layout: terms={terms}, dim={total_dim}, "
+                    f"expected={expected} (19-D)"
+                )
+        self._action_layout_checked = True
+
+    def _infer_chunk19(self, observation: dict[str, Any]) -> np.ndarray:
+        """Build the GR00T observation, run inference, and convert 24-D 30Hz -> 19-D simHz."""
         from gr00t.data.utils import parse_observation_gr00t
 
+        self._check_action_layout()
         obs = self._encode(observation)
         parsed = parse_observation_gr00t(obs, self.modality)
         action_dict, _ = self.model.get_action(parsed)
 
-        # Concatenate the per-modality action slices in the same order the
-        # dataset used: left_arm, right_arm, left_hand, right_hand, wheels.
         order = ["left_arm", "right_arm", "left_hand", "right_hand", "wheels"]
-        horizon = None
         parts = []
+        t_min = None
         for key in order:
-            arr = np.atleast_2d(np.asarray(action_dict[key][0], dtype=np.float32))
+            arr = np.asarray(action_dict[key][0], dtype=np.float32)
             if arr.ndim == 1:
                 arr = arr[:, None]
             parts.append(arr)
-            horizon = arr.shape[0] if horizon is None else min(horizon, arr.shape[0])
-        chunk = np.concatenate([p[:horizon] for p in parts], axis=-1)
-        return chunk
+            t_min = arr.shape[0] if t_min is None else min(t_min, arr.shape[0])
+        chunk24 = np.concatenate([p[:t_min] for p in parts], axis=-1)
+        return resample_and_convert_chunk(
+            chunk24=chunk24,
+            exec_horizon_30hz=self.exec_horizon_30hz,
+            dataset_fps=self.dataset_fps,
+            control_freq_hz=self.control_freq_hz,
+            gripper_close_threshold=self.gripper_close_threshold,
+        )
+
+    @staticmethod
+    def _merge_obs(observation: dict[str, Any]) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        gen = observation.get("embodiment_general_obs")
+        if isinstance(gen, dict):
+            merged.update(gen)
+        pol = observation.get("policy")
+        if isinstance(pol, dict):
+            merged.update(pol)
+        return merged
+
+    def _extract_frames(
+        self, observation: dict[str, Any]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
+        """Return (root_pos_local, R_root_w, eef_pos_local[2,3], [R_eef_l, R_eef_r])."""
+        merged = self._merge_obs(observation)
+
+        def _np(val: Any) -> np.ndarray:
+            return val.detach().cpu().numpy() if torch.is_tensor(val) else np.asarray(val)
+
+        if "eef_pos" not in merged or "eef_quat" not in merged:
+            raise KeyError(f"obs missing eef_pos/eef_quat; keys={sorted(merged.keys())}")
+
+        eef_pos = _np(merged["eef_pos"]).reshape(-1, 3)[:2].astype(np.float64)
+        eef_quat_raw = _np(merged["eef_quat"]).reshape(-1, 4)[:2]
+        eef_quat_xyzw = sim_quat_raw_to_xyzw_np(eef_quat_raw).astype(np.float64)
+        r_eef = [Rotation.from_quat(eef_quat_xyzw[i]).as_matrix() for i in range(2)]
+
+        if "root_pose" in merged:
+            rp = _np(merged["root_pose"]).reshape(-1)[:7]
+            root_pos = rp[:3].astype(np.float64)
+            root_quat_xyzw = sim_quat_raw_to_xyzw_np(rp[3:7]).astype(np.float64)
+        elif self._env is not None:
+            unwrapped = getattr(self._env, "unwrapped", self._env)
+            robot = unwrapped.scene["robot"]
+            rp_w = as_torch(robot.data.root_pose_w)[0].detach().cpu().numpy()
+            origin = unwrapped.scene.env_origins[0].detach().cpu().numpy()
+            root_pos = (rp_w[:3] - origin[:3]).astype(np.float64)
+            root_quat_xyzw = sim_quat_raw_to_xyzw_np(rp_w[3:7]).astype(np.float64)
+        else:
+            raise RuntimeError("Stage2Gr00tPolicy requires set_env(env) to read robot root_pose_w")
+
+        r_root = Rotation.from_quat(root_quat_xyzw).as_matrix()
+        return root_pos, r_root, eef_pos, r_eef
 
     def _encode(self, observation: dict[str, Any]) -> dict[str, Any]:
-        """Map an Isaac Lab obs dict onto the GR00T ``state.*`` / ``video.*`` keys."""
-        merged: dict[str, Any] = {}
-        for group in ("policy", "embodiment_general_obs"):
-            src = observation.get(group)
-            if isinstance(src, dict):
-                merged.update(src)
+        """Map an Isaac Lab obs dict onto GR00T ``state.*`` / ``video.*`` keys (with T=1 dim)."""
+        merged = self._merge_obs(observation)
+        root_pos, r_root, eef_pos, r_eef = self._extract_frames(observation)
 
-        def take(name_hint: str) -> np.ndarray | None:
-            for key, val in merged.items():
-                if name_hint in key.lower():
-                    arr = val.detach().cpu().numpy() if torch.is_tensor(val) else np.asarray(val)
-                    return arr
-            return None
+        left_xyz = (r_root.T @ (eef_pos[0] - root_pos)).astype(np.float32)
+        right_xyz = (r_root.T @ (eef_pos[1] - root_pos)).astype(np.float32)
+        r_left_tcp = (r_root.T @ r_eef[0]).astype(np.float32)
+        r_right_tcp = (r_root.T @ r_eef[1]).astype(np.float32)
 
-        out: dict[str, Any] = {}
+        if "gripper_pos" not in merged:
+            raise KeyError(f"obs missing gripper_pos; keys={sorted(merged.keys())}")
+        grip = (
+            merged["gripper_pos"].detach().cpu().numpy()
+            if torch.is_tensor(merged["gripper_pos"])
+            else np.asarray(merged["gripper_pos"])
+        )
+        grip = grip.reshape(-1)[:2].astype(np.float32)
 
-        # --- proprioceptive state (20 D) ---
-        state = take("state")
-        if state is None:
-            raise KeyError(f"no state-like key in observation: {list(merged)}")
-        state = np.asarray(state).reshape(-1)[:20]
-        out["state.left_arm"] = state[0:9]
-        out["state.right_arm"] = state[9:18]
-        out["state.left_hand"] = state[18:19]
-        out["state.right_hand"] = state[19:20]
+        out: dict[str, Any] = {
+            "state.left_arm": np.concatenate([left_xyz, r_left_tcp[0], r_left_tcp[1]])[None, :],
+            "state.right_arm": np.concatenate([right_xyz, r_right_tcp[0], r_right_tcp[1]])[None, :],
+            "state.left_hand": grip[0:1][None, :],
+            "state.right_hand": grip[1:2][None, :],
+        }
 
-        # --- three camera views ---
-        for cam_key, modality_key in CAMERA_MAP.items():
-            img = take(modality_key) if take(modality_key) is not None else take(cam_key)
-            if img is None:
-                raise KeyError(f"missing camera {cam_key} (modality {modality_key})")
-            img = np.asarray(img)
+        for cam_key, candidates in CAMERA_CANDIDATES.items():
+            img_val = None
+            for cand in candidates:
+                if cand in merged and merged[cand] is not None:
+                    img_val = merged[cand]
+                    break
+            if img_val is None:
+                raise KeyError(f"missing camera {cam_key} (tried {candidates}); keys={sorted(merged.keys())}")
+            img = img_val.detach().cpu().numpy() if torch.is_tensor(img_val) else np.asarray(img_val)
             if img.ndim == 4:
                 img = img[0]
-            if img.shape[0] == 3 and img.shape[-1] != 3:   # CHW -> HWC
+            if img.shape[0] in (3, 4) and img.shape[-1] not in (3, 4):
                 img = np.transpose(img, (1, 2, 0))
-            out[f"video.{modality_key}"] = img
+            if img.shape[-1] == 4:
+                img = img[..., :3]
+            if img.dtype != np.uint8:
+                img = np.clip(img * 255.0 if img.max() <= 1.5 else img, 0, 255).astype(np.uint8)
+            out[f"video.{cam_key}"] = img[None, ...]  # (T=1, H, W, 3) uint8
 
-        # --- language ---
         for lang_key in self.modality["language"].modality_keys:
             out[lang_key] = self.instruction
         return out

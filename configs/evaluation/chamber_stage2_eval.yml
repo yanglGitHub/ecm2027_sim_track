@@ -6,12 +6,21 @@
 
 policy_name: stage2_gr00t_policy:Stage2Gr00tPolicy
 checkpoint: /训练数据/gr00t_galbot/outputs/run_step2_3000_fix/checkpoint-3000
+gr00t_repo: /训练数据/gr00t_galbot/Isaac-GR00T-main
+modality_config_path: /训练数据/gr00t_galbot/scripts/galbot_config.py
+device: cuda:0
+action_device: cpu
 
 instruction: "Pick up the white disk from the chamber and place it on the side table."
 
+execution_horizon: 16
+dataset_fps: 30.0
+gripper_close_threshold: 0.85
+
 test_num: 5          # episodes to run
-horizon: 300         # max steps per episode (50 Hz control -> 6 s)
+horizon: 700         # max steps per episode (50 Hz control -> 14 s; median clip is ~11.3 s)
 lid_open_at_reset: true
+lid_settle_steps: 25 # 0.5 s @ 50 Hz hold-TCP settle after forcing lid open
 
 env_cfg:
   task: ChamberServiceTask
@@ -21,7 +30,7 @@ env_cfg:
   layout: robofinals/data/assets/Scene/scene04_1.usd
   enable_full_local_scene: true
   physics_backend: physx
-  device: cuda:0
+  device: cpu          # CPU physics avoids GPU PhysX table drift (commit 81eccab)
   num_envs: 1
   enable_cameras: true
   rl: null

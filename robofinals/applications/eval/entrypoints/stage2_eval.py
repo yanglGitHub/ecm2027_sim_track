@@ -40,6 +40,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import yaml
@@ -47,7 +48,47 @@ import yaml
 # Isaac Sim must be launched before anything that touches omni.
 os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
 os.environ.setdefault("PXR_WORK_THREAD_LIMIT", "1")
-sys.path.append("./")
+# Source-tree IsaacLab 3+ stores runtime quats in (x, y, z, w); prevent wxyz misdetection.
+os.environ.setdefault("LW_SIM_QUAT_LAYOUT", "xyzw")
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "policy"), str(_REPO_ROOT / "vendor" / "isaaclab_arena")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+def _prepare_windows_isaac_env() -> None:
+    """Apply Windows native Isaac Sim precautions (PATH sanitize, D: caches, _cache.json)."""
+    if os.name != "nt":
+        return
+    kept = []
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            if p and (not os.path.isdir(p) or os.listdir(p) is not None):
+                kept.append(p)
+        except OSError:
+            pass
+    os.environ["PATH"] = os.pathsep.join(kept)
+
+    fabpm_root = Path(__file__).resolve().parents[5]
+    if (fabpm_root / "caches").is_dir() or str(fabpm_root).lower().endswith("fabpm"):
+        for sub in ("warp", "omni", "xdg", "ov", "home", "optix"):
+            (fabpm_root / "caches" / sub).mkdir(parents=True, exist_ok=True)
+        (fabpm_root / "piptmp").mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("WARP_CACHE_PATH", str(fabpm_root / "caches" / "warp"))
+        os.environ.setdefault("OPTIX_CACHE_PATH", str(fabpm_root / "caches" / "optix"))
+        os.environ.setdefault("TMP", str(fabpm_root / "piptmp"))
+        os.environ.setdefault("TEMP", str(fabpm_root / "piptmp"))
+
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        try:
+            tex_dir = Path(local_appdata) / "ov" / "cache" / "texturecache"
+            tex_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = tex_dir / "_cache.json"
+            if not cache_file.exists():
+                cache_file.write_text("{}", encoding="utf-8")
+        except OSError:
+            pass
 
 
 def _expand(value):
@@ -59,72 +100,261 @@ def _expand(value):
 def parse_args():
     p = argparse.ArgumentParser(description="Stage-2 closed-loop evaluation")
     p.add_argument("--config", required=True, help="Stage-2 evaluation YAML")
-    p.add_argument("--headless", action="store_true", default=True)
-    p.add_argument("--enable_cameras", action="store_true", default=False,
-                   help="Must match the policy's observation requirements")
-    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--checkpoint", default=None, help="Override policy checkpoint path")
+    p.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--enable_cameras",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override env_cfg.enable_cameras (defaults to config value, or True)",
+    )
+    p.add_argument("--device", default=None, help="Policy inference device (e.g. cuda:0)")
     p.add_argument("--out-json", default="./eval_result/stage2_eval.json")
     p.add_argument("--max-steps", type=int, default=0, help="Override horizon")
+    p.add_argument("--episodes", type=int, default=0, help="Override test_num")
+    p.add_argument("--record-video", action="store_true", default=False)
+    p.add_argument("--video-dir", default=None, help="Directory for 3-view rollout MP4s")
+    p.add_argument(
+        "--dump-stills",
+        action="store_true",
+        default=False,
+        help="Also save native-resolution PNG stills (head 640x480, wrists 224x224) at key steps",
+    )
+    p.add_argument(
+        "--stills-every",
+        type=int,
+        default=100,
+        help="Save a native-resolution still every N control steps (default 100)",
+    )
     return p.parse_args()
 
 
-class Stage2Scorer:
-    """Awards only the stage-2 (lift) and stage-3 (in box, at rest) criteria.
+def _to_np_vec3(pos: Any) -> np.ndarray:
+    arr = pos.detach().cpu().numpy() if hasattr(pos, "detach") else np.asarray(pos)
+    return np.asarray(arr, dtype=np.float64).reshape(-1, 3)[0]
 
-    Deliberately bypasses ``_stage_flags`` / the stage-1 gate, because the policy
-    under test never opens the lid.
+
+def _extract_rgb_views(obs: dict[str, Any], target_h: int = 224) -> np.ndarray | None:
+    """Build one target_h x (sum of aspect-kept widths) x 3 uint8 frame.
+
+    The three cameras have different native sizes (head 640x480, wrists 224x224).
+    Each view is scaled to a common height **preserving its aspect ratio** and then
+    concatenated.  Row-subsampling the head view instead (the old behaviour) squashed
+    640x480 into 640x224, i.e. a 2.14x vertical distortion.
+    """
+    from policy.stage2_gr00t_policy import CAMERA_CANDIDATES, Stage2Gr00tPolicy
+
+    merged = Stage2Gr00tPolicy._merge_obs(obs) if isinstance(obs, dict) else {}
+    imgs = []
+    for cam_key in ("head_camera", "left_wrist_camera", "right_wrist_camera"):
+        val = None
+        for cand in CAMERA_CANDIDATES[cam_key]:
+            if cand in merged and merged[cand] is not None:
+                val = merged[cand]
+                break
+        if val is None:
+            return None
+        arr = val.detach().cpu().numpy() if hasattr(val, "detach") else np.asarray(val)
+        if arr.ndim == 4:
+            arr = arr[0]
+        if arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+            arr = np.transpose(arr, (1, 2, 0))
+        if arr.shape[-1] == 4:
+            arr = arr[..., :3]
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np.uint8)
+        imgs.append(arr)
+
+    import cv2
+
+    resized = []
+    for im in imgs:
+        h, w = im.shape[:2]
+        if h != target_h:
+            new_w = max(1, int(round(w * target_h / h)))
+            interp = cv2.INTER_AREA if h > target_h else cv2.INTER_CUBIC
+            im = cv2.resize(im, (new_w, target_h), interpolation=interp)
+        resized.append(im)
+    return np.concatenate(resized, axis=1)
+
+
+def _split_views(obs: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Return the three camera views at their **native** resolution (for stills)."""
+    from policy.stage2_gr00t_policy import CAMERA_CANDIDATES, Stage2Gr00tPolicy
+
+    merged = Stage2Gr00tPolicy._merge_obs(obs) if isinstance(obs, dict) else {}
+    out: dict[str, np.ndarray] = {}
+    for cam_key in ("head_camera", "left_wrist_camera", "right_wrist_camera"):
+        val = None
+        for cand in CAMERA_CANDIDATES[cam_key]:
+            if cand in merged and merged[cand] is not None:
+                val = merged[cand]
+                break
+        if val is None:
+            continue
+        arr = val.detach().cpu().numpy() if hasattr(val, "detach") else np.asarray(val)
+        if arr.ndim == 4:
+            arr = arr[0]
+        if arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+            arr = np.transpose(arr, (1, 2, 0))
+        if arr.shape[-1] == 4:
+            arr = arr[..., :3]
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np.uint8)
+        out[cam_key] = np.ascontiguousarray(arr)
+    return out
+
+
+def _write_mp4(path: Path, frames: list[np.ndarray], fps: float = 25.0) -> None:
+    if not frames:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import imageio.v2 as imageio
+
+        imageio.mimsave(str(path), frames, fps=fps)
+    except Exception:
+        import cv2
+
+        h, w, _ = frames[0].shape
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        for frame in frames:
+            writer.write(frame[:, :, ::-1])
+        writer.release()
+
+
+class Stage2Scorer:
+    """Awards only the stage-2 (lift) and stage-3 (in box, held still) criteria.
+
+    Maintains its own ``_old_part_ref``, ``_prev_pos``, and ``_in_box_hold_s``
+    so it is decoupled from ``ChamberServiceTask._check_success`` (which overwrites
+    ``task._prev_old_pos`` during ``env.step()`` and gates stage 2 on stage 1).
     """
 
-    def __init__(self, task, env):
+    def __init__(self, task, env, step_dt: float | None = None):
         self.task = task
         self.env = env
+        unwrapped = getattr(env, "unwrapped", env)
+        inferred_dt = float(getattr(task, "_step_dt", 0.0) or getattr(unwrapped, "step_dt", 0.0) or 0.02)
+        self.step_dt = float(step_dt if step_dt is not None else inferred_dt)
+        self.lift_height_m = float(getattr(task, "PART_LIFT_HEIGHT_M", 0.01))
+        self.stable_lin_vel = float(getattr(task, "STABLE_LIN_VEL", 0.05))
+        self.stable_duration_s = float(getattr(task, "STABLE_DURATION_S", 1.0))
+        self.reset()
 
-    def reset(self):
-        # The task latches the part's resting pose on the first scoring step after
-        # a reset; nothing to do here beyond letting _check_success run once.
-        return None
+    def reset(self) -> None:
+        self._old_part_ref: np.ndarray | None = None
+        self._prev_pos: np.ndarray | None = None
+        self._in_box_hold_s: float = 0.0
+        self.p2_part_lifted: bool = False
+        self.p3_in_box_any: bool = False
+        self.p3_part_in_box_stable: bool = False
+        self.max_lift_m: float = 0.0
+        self.min_box_dist_m: float | None = None
+        self.final_box_dist_m: float | None = None
 
-    def __call__(self):
-        import torch
+    def latch_reference(self) -> None:
+        old_pos_raw = self.task._asset_pos_w(self.env, "Chamber002")
+        old_pos = _to_np_vec3(old_pos_raw)
+        self._old_part_ref = old_pos.copy()
+        self._prev_pos = old_pos.copy()
+        self._in_box_hold_s = 0.0
 
-        task, env = self.task, self.env
-        old_pos = task._asset_pos_w(env, "Chamber002")
-        if not bool(task._ref_valid[0]):
+    def __call__(self) -> tuple[bool, bool] | None:
+        old_pos_raw = self.task._asset_pos_w(self.env, "Chamber002")
+        old_pos = _to_np_vec3(old_pos_raw)
+        if self._old_part_ref is None:
+            self.latch_reference()
             return None
 
-        ref = task._old_part_ref
-        lifted = bool(old_pos[0, 2] >= ref[0, 2] + task.PART_LIFT_HEIGHT_M)
-        in_box = bool(task._part_inside_box(env, old_pos)[0])
+        lift_m = float(old_pos[2] - self._old_part_ref[2])
+        if lift_m > self.max_lift_m:
+            self.max_lift_m = lift_m
+        lifted_now = bool(lift_m >= self.lift_height_m)
+        self.p2_part_lifted = self.p2_part_lifted or lifted_now
 
-        still = True
-        if task._prev_old_pos is not None and task._step_dt > 0.0:
-            speed = torch.linalg.vector_norm(old_pos - task._prev_old_pos, dim=1) / task._step_dt
-            still = bool(speed[0] <= task.STABLE_LIN_VEL)
-        return lifted, bool(in_box and still)
+        in_box_now = bool(self.task._part_inside_box(self.env, old_pos_raw)[0])
+        self.p3_in_box_any = self.p3_in_box_any or in_box_now
+
+        if self._prev_pos is not None and self.step_dt > 0.0:
+            speed = float(np.linalg.norm(old_pos - self._prev_pos) / self.step_dt)
+        else:
+            speed = 0.0
+        still_now = bool(speed <= self.stable_lin_vel)
+
+        if in_box_now and still_now:
+            self._in_box_hold_s += self.step_dt
+        else:
+            self._in_box_hold_s = 0.0
+
+        stable_now = bool(
+            in_box_now and still_now and self._in_box_hold_s >= (self.stable_duration_s - 1e-9)
+        )
+        self.p3_part_in_box_stable = self.p3_part_in_box_stable or stable_now
+        self._prev_pos = old_pos.copy()
+
+        if hasattr(self.task, "_box_geometry"):
+            try:
+                cx, cy, _half, _rim_z = self.task._box_geometry()
+                dist = float(np.linalg.norm(old_pos[:2] - np.array([float(cx), float(cy)], dtype=np.float64)))
+                self.final_box_dist_m = dist
+                self.min_box_dist_m = dist if self.min_box_dist_m is None else min(self.min_box_dist_m, dist)
+            except Exception:
+                pass
+
+        return lifted_now, stable_now
 
 
 def main():
+    _prepare_windows_isaac_env()
     args = parse_args()
-    _saved_argv = list(sys.argv)
+    # Neutralise argv for the WHOLE run, not just around the env_server import.
+    # `robofinals/applications/eval/entrypoints/policy.py` executes
+    # `args_cli = parser.parse_args()` at MODULE level (line 102), and that module is
+    # reached lazily from inside the rollout loop (`_extract_rgb_views` -> policy.*).
+    # If argv still holds our --config/--out-json/..., that parse dies with
+    # "unrecognized arguments". Keeping argv clean for the whole main() is the only
+    # place we can fix this without touching vendor code.
+    sys.argv = [sys.argv[0]]
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
-    for key in ("checkpoint",):
-        if key in cfg:
+    if args.checkpoint:
+        cfg["checkpoint"] = args.checkpoint
+    for key in ("checkpoint", "modality_config_path", "backbone_model_path", "gr00t_repo"):
+        if key in cfg and cfg[key] is not None:
             cfg[key] = _expand(cfg[key])
-    env_cfg = cfg.get("env_cfg") or {}
+    policy_device = args.device or str(cfg.get("device", "cuda:0"))
+    cfg["device"] = policy_device
+
+    env_cfg = dict(cfg.get("env_cfg") or {})
     if "layout" in env_cfg:
         env_cfg["layout"] = _expand(env_cfg["layout"])
 
-    horizon = args.max_steps or int(cfg.get("horizon", 300))
-    episodes = int(cfg.get("test_num", 1))
+    enable_cameras = bool(
+        env_cfg.get("enable_cameras", True) if args.enable_cameras is None else args.enable_cameras
+    )
+    env_cfg["enable_cameras"] = enable_cameras
+    env_device = str(env_cfg.get("device", "cpu"))
+    env_cfg["device"] = env_device
+
+    horizon = args.max_steps or int(cfg.get("horizon", 700))
+    episodes = args.episodes or int(cfg.get("test_num", 5))
     force_lid_open = bool(cfg.get("lid_open_at_reset", True))
+    lid_settle_steps = int(cfg.get("lid_settle_steps", 25))
     out_json = Path(args.out_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)
+    video_dir = Path(args.video_dir) if args.video_dir else (out_json.parent / "videos")
+    stills_dir = out_json.parent / "stills"
+    if args.dump_stills:
+        stills_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[stage2_eval] checkpoint={cfg['checkpoint']}")
-    print(f"[stage2_eval] horizon={horizon} episodes={episodes} force_lid_open={force_lid_open}")
+    print(
+        f"[stage2_eval] horizon={horizon} episodes={episodes} force_lid_open={force_lid_open} "
+        f"env_device={env_device} policy_device={policy_device} enable_cameras={enable_cameras}"
+    )
 
     # ---- launch the app + build the env through the project's own factory ----
     # NOTE: env_server builds its config via make_env_cfg(), which registers the gym
@@ -135,8 +365,8 @@ def main():
 
     launcher = AppLauncher(argparse.Namespace(
         headless=args.headless,
-        enable_cameras=args.enable_cameras,
-        device=args.device,
+        enable_cameras=enable_cameras,
+        device=env_device,
         livestream=-1,
         kit_args="",
         anti_aliasing=0,
@@ -148,11 +378,9 @@ def main():
     CompatibilityLayer(backend=env_cfg.get("physics_backend")).enable()
 
     # env_server's helpers read a module-level ``args_cli``; provide the bits they use.
-    # It also parses sys.argv at import time, so neutralise argv first.
-    sys.argv = [sys.argv[0]]
+    # argv was already neutralised at the top of main() (see the comment there), so the
+    # import-time parse in env_server/policy sees a clean argv.
     from robofinals.applications.eval.entrypoints import env_server as _es
-
-    sys.argv = _saved_argv
 
     _es.args_cli = argparse.Namespace(
         headless=args.headless,
@@ -174,13 +402,13 @@ def main():
 
     cfg_obj = DotDict(env_cfg)
     defaults = {
-        "scene_backend": "local", "task_backend": "local", "device": args.device,
+        "scene_backend": "local", "task_backend": "local", "device": env_device,
         "robot_scale": 1.0, "first_person_view": False, "disable_fabric": False,
         "num_envs": 1, "usd_simplify": False, "video": False, "for_rl": False,
         "variant": "Visual", "concatenate_terms": False, "distributed": False,
         "physics_backend": None, "seed": 42, "sources": None, "object_projects": None,
         "execute_mode": "eval", "replay_cfgs": {"add_camera_to_observation": True},
-        "enable_full_local_scene": False, "enable_cameras": args.enable_cameras,
+        "enable_full_local_scene": False, "enable_cameras": enable_cameras,
         "rl": None, "init_robot_base_pos": None, "init_robot_base_ori": None,
     }
     for k, v in defaults.items():
@@ -203,7 +431,14 @@ def main():
 
     task = getattr(env, "task", None) or getattr(getattr(env, "unwrapped", None), "task", None)
     if task is None:
-        # The success term owns the ChamberServiceTask instance in this codebase.
+        for holder in (env, getattr(env, "unwrapped", None)):
+            cand = getattr(getattr(getattr(holder, "cfg", None), "isaaclab_arena_env", None), "task", None)
+            if cand is not None:
+                task = cand
+                print("[stage2_eval] task resolved via cfg.isaaclab_arena_env.task")
+                break
+    if task is None:
+        # Fallback: inspect termination terms if arena_env reference is absent.
         for holder_name in ("unwrapped", ""):
             holder = getattr(env, holder_name) if holder_name else env
             if holder is None:
@@ -212,8 +447,10 @@ def main():
             for term_name in list(getattr(tm, "active_terms", []) or []):
                 if "success" in str(term_name).lower():
                     cand = tm.get_term(term_name)
-                    if cand is not None:
-                        task = cand
+                    cand_fn = getattr(cand, "func", cand)
+                    cand_self = getattr(cand_fn, "__self__", cand_fn)
+                    if cand_self is not None and hasattr(cand_self, "_asset_pos_w"):
+                        task = cand_self
                         print(f"[stage2_eval] task resolved via termination term {term_name!r}")
                         break
             if task is not None:
@@ -233,8 +470,17 @@ def main():
     import importlib
 
     module_name, _, class_name = str(cfg["policy_name"]).partition(":")
-    policy_cls = getattr(importlib.import_module(module_name), class_name)
+    try:
+        policy_mod = importlib.import_module(module_name)
+    except ModuleNotFoundError:
+        if "." not in module_name:
+            policy_mod = importlib.import_module(f"policy.{module_name}")
+        else:
+            raise
+    policy_cls = getattr(policy_mod, class_name)
     policy = policy_cls(cfg)
+    if hasattr(policy, "set_env"):
+        policy.set_env(env)
     print("[stage2_eval] policy loaded")
 
     records = []
@@ -242,35 +488,143 @@ def main():
 
     for ep in range(episodes):
         obs, _ = env.reset()
-
-        if force_lid_open and getattr(task, "chamber", None) is not None:
-            task.chamber.set_joint_state(1.0, 1.0, env, task.chamber.lid_joint_names)
-            zero = torch.zeros(env.num_envs, env.action_space.shape[-1], device=env.device)
-            for _ in range(5):
-                env.step(zero)
-            obs, _ = env.reset() if obs is None else (obs, None)
-
+        scorer.reset()
         if hasattr(policy, "reset_model"):
             policy.reset_model()
 
-        p2_hit = p3_hit = False
+        if force_lid_open and getattr(task, "chamber", None) is not None:
+            task.chamber.set_joint_state(1.0, 1.0, env, task.chamber.lid_joint_names)
+            unwrapped = getattr(env, "unwrapped", env)
+            joint_abs = cfg.get("settle_joint_positions") or {}
+            joint_rel = cfg.get("settle_joint_pos_rel") or {}
+            if (joint_abs or joint_rel) and hasattr(unwrapped, "scene") and "robot" in unwrapped.scene.keys():
+                robot = unwrapped.scene["robot"]
+                names = list(robot.data.joint_names)
+                joint_map = joint_rel if joint_rel else joint_abs
+                ids = [names.index(k) for k in joint_map if k in names]
+                if ids:
+                    vals = [float(joint_map[names[i]]) for i in ids]
+                    q_set = torch.tensor(vals, dtype=torch.float32, device=unwrapped.device).unsqueeze(0).expand(env.num_envs, -1)
+                    if joint_rel:
+                        q_set = robot.data.default_joint_pos[:, ids] + q_set
+                    dq_zero = torch.zeros_like(q_set)
+                    robot.write_joint_state_to_sim(q_set, dq_zero, joint_ids=ids)
+                    robot.set_joint_position_target(q_set, joint_ids=ids)
+            if hasattr(unwrapped, "scene"):
+                unwrapped.scene.write_data_to_sim()
+            if hasattr(unwrapped, "sim"):
+                unwrapped.sim.forward()
+            if hasattr(unwrapped, "scene"):
+                unwrapped.scene.update(dt=0.0)
+            if hasattr(unwrapped, "observation_manager"):
+                obs = unwrapped.observation_manager.compute()
+            l_target = cfg.get("settle_left_arm_pose")
+            r_target = cfg.get("settle_right_arm_pose")
+            if l_target is not None and r_target is not None:
+                l_arr = np.asarray(l_target, dtype=np.float32).reshape(7)
+                r_arr = np.asarray(r_target, dtype=np.float32).reshape(7)
+                l_arr[3:7] /= max(float(np.linalg.norm(l_arr[3:7])), 1e-8)
+                r_arr[3:7] /= max(float(np.linalg.norm(r_arr[3:7])), 1e-8)
+                lift_z = float(cfg.get("settle_clear_z", 1.45))
+                mid_steps = max(1, lid_settle_steps // 2)
+                for s_idx in range(lid_settle_steps):
+                    l_cur = l_arr.copy()
+                    r_cur = r_arr.copy()
+                    if s_idx < mid_steps:
+                        l_cur[2] = max(l_cur[2], lift_z)
+                        r_cur[2] = max(r_cur[2], lift_z)
+                    vec19 = np.concatenate(
+                        [l_cur, r_cur, np.array([1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)]
+                    )
+                    hold = torch.from_numpy(vec19).to(device=env.device, dtype=torch.float32).unsqueeze(0)
+                    if env.num_envs > 1:
+                        hold = hold.expand(env.num_envs, -1)
+                    obs, _, _, _, _ = env.step(hold)
+            else:
+                for _ in range(lid_settle_steps):
+                    if hasattr(policy, "compute_hold_action"):
+                        hold = policy.compute_hold_action(obs)
+                    else:
+                        hold = torch.zeros(env.num_envs, env.action_space.shape[-1], device=env.device)
+                    obs, _, _, _, _ = env.step(hold)
+
+        scorer.latch_reference()
+        lid_norm_init = None
+        if hasattr(task, "_lid_state"):
+            try:
+                lid_norm_t, _ = task._lid_state(env)
+                lid_norm_init = float(lid_norm_t[0])
+            except Exception:
+                lid_norm_init = None
+
+        video_frames: list[np.ndarray] = []
+        if args.record_video:
+            first_frame = _extract_rgb_views(obs)
+            if first_frame is not None:
+                video_frames.append(first_frame)
+
+        def _dump_stills(tag: str) -> None:
+            """Save native-resolution PNGs (no resampling) for the three cameras."""
+            if not args.dump_stills:
+                return
+            try:
+                import cv2
+
+                views = _split_views(obs)
+                for cam, img in views.items():
+                    cv2.imwrite(
+                        str(stills_dir / f"ep{ep:03d}_{tag}_{cam}.png"),
+                        cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+                    )
+            except Exception as exc:  # never let stills break the rollout
+                print(f"[stage2_eval] stills failed at {tag}: {exc}")
+
+        if args.dump_stills:
+            _dump_stills("s0000")
+
         steps_used = 0
         for t in range(horizon):
             action = policy.get_action(obs)
-            obs, _, _, _ = env.step(action)
+            obs, _, terminated, truncated, _ = env.step(action)
             steps_used = t + 1
-            m = scorer()
-            if m is not None:
-                p2, p3 = m
-                p2_hit = p2_hit or p2
-                p3_hit = p3_hit or p3
-            if p3_hit:
+            scorer()
+            if args.record_video:
+                frame = _extract_rgb_views(obs)
+                if frame is not None:
+                    video_frames.append(frame)
+            if args.dump_stills and steps_used % max(1, args.stills_every) == 0:
+                _dump_stills(f"s{steps_used:04d}")
+            if scorer.p3_part_in_box_stable:
+                break
+            term_flag = bool(terminated[0]) if hasattr(terminated, "__len__") else bool(terminated)
+            trunc_flag = bool(truncated[0]) if hasattr(truncated, "__len__") else bool(truncated)
+            if term_flag or trunc_flag:
                 break
 
-        rec = {"episode": ep, "p2_part_lifted": p2_hit,
-               "p3_part_in_box_stable": p3_hit, "steps_used": steps_used}
+        if args.dump_stills:
+            _dump_stills(f"s{steps_used:04d}_final")
+
+        if args.record_video and video_frames:
+            _write_mp4(video_dir / f"ep_{ep:03d}.mp4", video_frames, fps=25.0)
+
+        rec = {
+            "episode": ep,
+            "lid_norm_init": lid_norm_init,
+            "p2_part_lifted": scorer.p2_part_lifted,
+            "p3_in_box_any": scorer.p3_in_box_any,
+            "p3_part_in_box_stable": scorer.p3_part_in_box_stable,
+            "max_lift_m": round(scorer.max_lift_m, 4),
+            "min_box_dist_m": round(scorer.min_box_dist_m, 4) if scorer.min_box_dist_m is not None else None,
+            "final_box_dist_m": round(scorer.final_box_dist_m, 4) if scorer.final_box_dist_m is not None else None,
+            "steps_used": steps_used,
+        }
         records.append(rec)
-        print(f"[stage2_eval] ep{ep}: p2={p2_hit} p3={p3_hit} steps={steps_used}", flush=True)
+        print(
+            f"[stage2_eval] ep{ep}: lid={lid_norm_init} p2={scorer.p2_part_lifted} "
+            f"p3_any={scorer.p3_in_box_any} p3={scorer.p3_part_in_box_stable} "
+            f"max_lift={scorer.max_lift_m:.3f}m steps={steps_used}",
+            flush=True,
+        )
 
     n = max(1, len(records))
     summary = {
@@ -279,19 +633,22 @@ def main():
         "horizon": horizon,
         "episodes": len(records),
         "p2_lift_rate": sum(r["p2_part_lifted"] for r in records) / n,
+        "p3_any_rate": sum(r["p3_in_box_any"] for r in records) / n,
         "p3_in_box_rate": sum(r["p3_part_in_box_stable"] for r in records) / n,
         "records": records,
         "note": ("Stage-2 subtask only. P2 = old part raised >= PART_LIFT_HEIGHT_M; "
-                 "P3 = part inside box and at rest. NOT comparable to the official "
+                 "P3 = part inside box and held still >= STABLE_DURATION_S. NOT comparable to the official "
                  "six-stage 13-point score."),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[stage2_eval] WROTE {out_json}")
     print(f"[stage2_eval] p2_lift_rate={summary['p2_lift_rate']:.1%} "
+          f"p3_any_rate={summary['p3_any_rate']:.1%} "
           f"p3_in_box_rate={summary['p3_in_box_rate']:.1%}")
 
     env.close()
+    simulation_app.close()
 
 
 if __name__ == "__main__":
