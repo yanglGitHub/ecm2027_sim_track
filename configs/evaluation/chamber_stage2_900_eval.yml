@@ -1,0 +1,70 @@
+# Stage-2 closed-loop eval for the 900-episode, 2-epoch, frozen-VLM run (2026-12-13).
+#
+# Differences vs chamber_stage2_400_eval.yml:
+#   checkpoint -> run_step2_900_2gpu/checkpoint-{9038,18076} (override with --checkpoint)
+#   gr00t_repo / modality_config_path -> the LOCAL code bundle pushed to fabPM_code
+#   backbone_model_path -> vilab-local Cosmos-Reason2-2B (checkpoint config.json has a
+#                          medical-only model_name, so the overlay rewrites it)
+#
+# Everything else (geometry, settle pose, instruction, horizon) is byte-identical to
+# the 400-episode config, so numbers stay comparable across the two runs.
+#
+# NOTE: instruction must match the 900-episode training prompt EXACTLY.
+
+policy_name: stage2_gr00t_policy:Stage2Gr00tPolicy
+
+# Overridden per checkpoint by --checkpoint; kept here as the default (final checkpoint).
+checkpoint: /data/wangyc/vla_eval_900/checkpoints/ckpt-18076-vilab
+gr00t_repo: /data/wangyc/fabPM_code/gr00t_4090_infra/src
+modality_config_path: /data/wangyc/fabPM_code/scripts/env/galbot_config.py
+backbone_model_path: /data/wangyc/gr00t_infra/checkpoints/nvidia/Cosmos-Reason2-2B
+device: cuda:0
+action_device: cpu
+
+instruction: "Pick up the disk from the chamber and place it on the side table."
+
+execution_horizon: 16
+dataset_fps: 30.0
+gripper_close_threshold: 0.85
+
+test_num: 10
+horizon: 800
+lid_open_at_reset: true
+lid_settle_steps: 15
+
+settle_joint_pos_rel:
+  head_joint1: -0.0002
+  head_joint2: 0.0057
+  left_arm_joint1: -0.6876
+  left_arm_joint2: 0.5012
+  left_arm_joint3: -0.0554
+  left_arm_joint4: -0.3483
+  left_arm_joint5: -0.4938
+  left_arm_joint6: 0.6097
+  left_arm_joint7: 0.3798
+  right_arm_joint1: 0.8148
+  right_arm_joint2: -0.6214
+  right_arm_joint3: -0.9035
+  right_arm_joint4: 0.1124
+  right_arm_joint5: -0.4099
+  right_arm_joint6: -0.3846
+  right_arm_joint7: -0.6902
+
+env_cfg:
+  task: ChamberServiceTask
+  scene_backend: local
+  task_backend: local
+  robot: Galbot-Mobile
+  # Scene assets are DATA, not code: use the copy already on the eval host rather
+  # than shipping 75 MiB of USD through the code deploy channel.
+  layout: /data/wangyc/vla/robofinals/data/assets/Scene/scene04_1.usd
+  enable_full_local_scene: true
+  physics_backend: physx
+  device: cpu
+  num_envs: 1
+  enable_cameras: true
+  rl: null
+  sources: []
+  object_projects: []
+  init_robot_base_pos: [-0.78, -0.76, 0.0]
+  init_robot_base_ori: [0.0, 0.0, 1.5708]
