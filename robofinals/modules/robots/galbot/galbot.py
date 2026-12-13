@@ -269,7 +269,19 @@ class GalbotEnvCfg(LwEmbodimentBase):
             self.scene_config.robot = GALBOT_MOBILE_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
             self.scene_config.ground = AssetBaseCfg(
                 prim_path="/World/galbot_ground",
-                spawn=sim_utils.GroundPlaneCfg(size=(100.0, 100.0), color=(0.18, 0.18, 0.18)),
+                spawn=sim_utils.GroundPlaneCfg(
+                    size=(100.0, 100.0),
+                    color=(0.18, 0.18, 0.18),
+                    # Isaac 6.0 defaults this to
+                    # https://omniverse-content-production.s3-.../Grid/default_environment.usd
+                    # which an air-gapped eval host cannot fetch. When LW_GROUND_USD
+                    # points at a local copy, use it instead.
+                    **(
+                        {"usd_path": os.environ["LW_GROUND_USD"]}
+                        if os.environ.get("LW_GROUND_USD")
+                        else {}
+                    ),
+                ),
             )
         self.scene_config.robot.spawn.scale = (robot_scale, robot_scale, robot_scale)
 
