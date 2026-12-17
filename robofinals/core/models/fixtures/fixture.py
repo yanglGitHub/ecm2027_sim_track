@@ -431,9 +431,10 @@ class Fixture:
             else:
                 desired_min = joint_min + (joint_max - joint_min) * (1 - max)
                 desired_max = joint_min + (joint_max - joint_min) * (1 - min)
+            n_e = env.num_envs if env_ids is None else len(env_ids)
             env.scene.articulations[self.name].write_joint_position_to_sim(
                 torch.tensor(
-                    [[self.rng.uniform(float(desired_min), float(desired_max))]],
+                    [[self.rng.uniform(float(desired_min), float(desired_max))] for _ in range(n_e)],
                     device=env.device,
                     dtype=torch.float32,
                 ),

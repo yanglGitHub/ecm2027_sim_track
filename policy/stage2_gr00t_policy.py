@@ -155,11 +155,17 @@ class Stage2Gr00tPolicy(BasePolicy):
         self.dataset_fps = float(usr_args.get("dataset_fps", 30.0))
         self.control_freq_hz = float(usr_args.get("control_freq_hz", 50.0))
         self.gripper_close_threshold = float(usr_args.get("gripper_close_threshold", 0.85))
+        self.quantize_gripper_state = bool(usr_args.get("quantize_gripper_state", False))
+        self.state_source = str(usr_args.get("state_source", "obs")).strip().lower()
+        if self.state_source not in ("obs", "last_cmd"):
+            raise ValueError(f"Unsupported state_source={self.state_source!r}; expected 'obs' or 'last_cmd'")
         self.model_device = str(usr_args.get("device", "cuda:0"))
         self.action_device = str(usr_args.get("action_device", "cpu"))
+        self.compile_policy = bool(usr_args.get("compile_policy", False))
         self._env: Any = None
-        self._chunk19: np.ndarray | None = None
+        self._chunk19: np.ndarray | None = None  # shape (N, T_sim, 19)
         self._chunk_idx = 0
+        self._last_cmd_state: np.ndarray | None = None  # shape (N, 20) when state_source == "last_cmd"
         self._action_layout_checked = False
         super().__init__(usr_args)
 
@@ -180,6 +186,8 @@ class Stage2Gr00tPolicy(BasePolicy):
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
         # Register Galbot NEW_EMBODIMENT modality before loading if provided
         mod_cfg_path = usr_args.get("modality_config_path")
@@ -216,35 +224,87 @@ class Stage2Gr00tPolicy(BasePolicy):
             strict=True,
         )
         self.modality = self.model.get_modality_config()
+        if self.compile_policy:
+            self._try_compile_model()
         return self.model
 
+    def _try_compile_model(self) -> None:
+        """Compile DiT action head (and VLM backbone when flash_attention_2 is active)."""
+        try:
+            backbone = getattr(getattr(self.model, "model", None), "backbone", None)
+            attn_impl = getattr(getattr(getattr(backbone, "model", None), "config", None), "_attn_implementation", None)
+            if backbone is not None and attn_impl == "flash_attention_2":
+                from gr00t.model.modules.qwen3_compile import compile_qwen3_vl
+
+                compile_qwen3_vl(backbone, strategy="whole_submodules", mode="default")
+                print("[stage2_eval] compiled VLM backbone (whole_submodules, default)", flush=True)
+            else:
+                print(f"[stage2_eval] VLM compile skipped (attn_impl={attn_impl})", flush=True)
+        except Exception as exc:
+            print(f"[stage2_eval] VLM compile skipped: {exc}", flush=True)
+        try:
+            dit = getattr(getattr(getattr(self.model, "model", None), "action_head", None), "model", None)
+            if dit is not None:
+                self.model.model.action_head.model = torch.compile(dit, mode="default", fullgraph=False)
+                print("[stage2_eval] compiled DiT action head (default)", flush=True)
+        except Exception as exc:
+            print(f"[stage2_eval] DiT compile skipped: {exc}", flush=True)
+
     def get_action(self, observation: dict[str, Any] | None = None) -> torch.Tensor:
-        """Return one (1, 19) float32 tensor action for ``env.step()``."""
-        if self._chunk19 is None or self._chunk_idx >= len(self._chunk19):
-            self._chunk19 = self._infer_chunk19(observation)
+        """Return (N, 19) float32 tensor action for ``env.step()``."""
+        if self._chunk19 is None or self._chunk_idx >= self._chunk19.shape[1]:
+            self._chunk19 = self._infer_chunk19_batch(observation)
             self._chunk_idx = 0
-        act = self._chunk19[self._chunk_idx]
+        act = self._chunk19[:, self._chunk_idx, :]
         self._chunk_idx += 1
-        return torch.from_numpy(act).to(device=self.action_device, dtype=torch.float32).unsqueeze(0)
+        self._record_last_cmd_state(act)
+        return torch.from_numpy(act).to(device=self.action_device, dtype=torch.float32)
+
+    @staticmethod
+    def _act19_to_state20(act19: np.ndarray) -> np.ndarray:
+        """Convert (N, 19) simulator command into (N, 20) GR00T state layout."""
+        l_mat = Rotation.from_quat(act19[:, 3:7].astype(np.float64)).as_matrix().astype(np.float32)
+        r_mat = Rotation.from_quat(act19[:, 10:14].astype(np.float64)).as_matrix().astype(np.float32)
+        l_grip = np.where(act19[:, 14:15] < 0.0, 1.703, 0.0).astype(np.float32)
+        r_grip = np.where(act19[:, 15:16] < 0.0, 1.703, 0.0).astype(np.float32)
+        return np.concatenate(
+            [
+                act19[:, 0:3].astype(np.float32),
+                l_mat[:, :2, :].reshape(-1, 6),
+                act19[:, 7:10].astype(np.float32),
+                r_mat[:, :2, :].reshape(-1, 6),
+                l_grip,
+                r_grip,
+            ],
+            axis=1,
+        )
+
+    def _record_last_cmd_state(self, act19: np.ndarray) -> None:
+        if self.state_source == "last_cmd":
+            self._last_cmd_state = self._act19_to_state20(act19)
 
     def compute_hold_action(self, observation: dict[str, Any]) -> torch.Tensor:
-        """Build a (1, 19) hold-current-TCP action (grippers open, base still) for reset settle."""
-        root_pos, r_root, eef_pos, r_eef = self._extract_frames(observation)
-        left_xyz = r_root.T @ (eef_pos[0] - root_pos)
-        right_xyz = r_root.T @ (eef_pos[1] - root_pos)
-        # Note: env DifferentialIK expects link7/TCP orientation in root frame (WITHOUT RX180)
-        left_quat = Rotation.from_matrix(r_root.T @ r_eef[0]).as_quat().astype(np.float32)
-        right_quat = Rotation.from_matrix(r_root.T @ r_eef[1]).as_quat().astype(np.float32)
-        hold = np.concatenate(
-            [
-                left_xyz.astype(np.float32),
-                left_quat,
-                right_xyz.astype(np.float32),
-                right_quat,
-                np.array([1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32),
-            ]
-        )
-        return torch.from_numpy(hold).to(device=self.action_device, dtype=torch.float32).unsqueeze(0)
+        """Build a (N, 19) hold-current-TCP action (grippers open, base still) for reset settle."""
+        n_envs = self._infer_num_envs(observation)
+        holds = []
+        for idx in range(n_envs):
+            root_pos, r_root, eef_pos, r_eef = self._extract_frames(observation, env_idx=idx)
+            left_xyz = r_root.T @ (eef_pos[0] - root_pos)
+            right_xyz = r_root.T @ (eef_pos[1] - root_pos)
+            left_quat = Rotation.from_matrix(r_root.T @ r_eef[0]).as_quat().astype(np.float32)
+            right_quat = Rotation.from_matrix(r_root.T @ r_eef[1]).as_quat().astype(np.float32)
+            holds.append(
+                np.concatenate(
+                    [
+                        left_xyz.astype(np.float32),
+                        left_quat,
+                        right_xyz.astype(np.float32),
+                        right_quat,
+                        np.array([1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                    ]
+                )
+            )
+        return torch.from_numpy(np.stack(holds, axis=0)).to(device=self.action_device, dtype=torch.float32)
 
     def eval(self, task_env, observation, usr_args, video_writer) -> bool:
         raise NotImplementedError("use the stage2_eval entrypoint, not the six-stage one")
@@ -252,6 +312,7 @@ class Stage2Gr00tPolicy(BasePolicy):
     def reset_model(self) -> None:
         self._chunk19 = None
         self._chunk_idx = 0
+        self._last_cmd_state = None
 
     # ---------------- internals ----------------
 
@@ -277,32 +338,66 @@ class Stage2Gr00tPolicy(BasePolicy):
                 )
         self._action_layout_checked = True
 
-    def _infer_chunk19(self, observation: dict[str, Any]) -> np.ndarray:
-        """Build the GR00T observation, run inference, and convert 24-D 30Hz -> 19-D simHz."""
+    def _infer_num_envs(self, observation: dict[str, Any]) -> int:
+        if self._env is not None and hasattr(self._env, "num_envs"):
+            return int(self._env.num_envs)
+        merged = self._merge_obs(observation)
+        if "eef_pos" in merged:
+            val = merged["eef_pos"]
+            return int(val.shape[0]) if hasattr(val, "shape") and len(val.shape) >= 2 else 1
+        return 1
+
+    def _infer_chunk19_batch(self, observation: dict[str, Any]) -> np.ndarray:
+        """Build batched GR00T observation, run inference once for N envs, return (N, T_sim, 19)."""
         from gr00t.data.utils import parse_observation_gr00t
 
         self._check_action_layout()
-        obs = self._encode(observation)
-        parsed = parse_observation_gr00t(obs, self.modality)
-        action_dict, _ = self.model.get_action(parsed)
+        n_envs = self._infer_num_envs(observation)
+        parsed_list = [
+            parse_observation_gr00t(self._encode(observation, env_idx=i), self.modality)
+            for i in range(n_envs)
+        ]
+        if n_envs == 1:
+            batched = parsed_list[0]
+        else:
+            batched = {
+                "video": {
+                    k: np.concatenate([p["video"][k] for p in parsed_list], axis=0)
+                    for k in parsed_list[0]["video"]
+                },
+                "state": {
+                    k: np.concatenate([p["state"][k] for p in parsed_list], axis=0)
+                    for k in parsed_list[0]["state"]
+                },
+                "language": {
+                    k: [p["language"][k][0] for p in parsed_list]
+                    for k in parsed_list[0]["language"]
+                },
+            }
+        action_dict, _ = self.model.get_action(batched)
 
         order = ["left_arm", "right_arm", "left_hand", "right_hand", "wheels"]
-        parts = []
-        t_min = None
-        for key in order:
-            arr = np.asarray(action_dict[key][0], dtype=np.float32)
-            if arr.ndim == 1:
-                arr = arr[:, None]
-            parts.append(arr)
-            t_min = arr.shape[0] if t_min is None else min(t_min, arr.shape[0])
-        chunk24 = np.concatenate([p[:t_min] for p in parts], axis=-1)
-        return resample_and_convert_chunk(
-            chunk24=chunk24,
-            exec_horizon_30hz=self.exec_horizon_30hz,
-            dataset_fps=self.dataset_fps,
-            control_freq_hz=self.control_freq_hz,
-            gripper_close_threshold=self.gripper_close_threshold,
-        )
+        chunks = []
+        for i in range(n_envs):
+            parts = []
+            t_min = None
+            for key in order:
+                arr = np.asarray(action_dict[key][i], dtype=np.float32)
+                if arr.ndim == 1:
+                    arr = arr[:, None]
+                parts.append(arr)
+                t_min = arr.shape[0] if t_min is None else min(t_min, arr.shape[0])
+            chunk24 = np.concatenate([p[:t_min] for p in parts], axis=-1)
+            chunks.append(
+                resample_and_convert_chunk(
+                    chunk24=chunk24,
+                    exec_horizon_30hz=self.exec_horizon_30hz,
+                    dataset_fps=self.dataset_fps,
+                    control_freq_hz=self.control_freq_hz,
+                    gripper_close_threshold=self.gripper_close_threshold,
+                )
+            )
+        return np.stack(chunks, axis=0)
 
     @staticmethod
     def _merge_obs(observation: dict[str, Any]) -> dict[str, Any]:
@@ -316,9 +411,9 @@ class Stage2Gr00tPolicy(BasePolicy):
         return merged
 
     def _extract_frames(
-        self, observation: dict[str, Any]
+        self, observation: dict[str, Any], env_idx: int = 0
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
-        """Return (root_pos_local, R_root_w, eef_pos_local[2,3], [R_eef_l, R_eef_r])."""
+        """Return (root_pos_local, R_root_w, eef_pos_local[2,3], [R_eef_l, R_eef_r]) for env_idx."""
         merged = self._merge_obs(observation)
 
         def _np(val: Any) -> np.ndarray:
@@ -327,20 +422,33 @@ class Stage2Gr00tPolicy(BasePolicy):
         if "eef_pos" not in merged or "eef_quat" not in merged:
             raise KeyError(f"obs missing eef_pos/eef_quat; keys={sorted(merged.keys())}")
 
-        eef_pos = _np(merged["eef_pos"]).reshape(-1, 3)[:2].astype(np.float64)
-        eef_quat_raw = _np(merged["eef_quat"]).reshape(-1, 4)[:2]
+        eef_pos_all = _np(merged["eef_pos"])
+        eef_pos_slice = (
+            eef_pos_all[env_idx]
+            if (eef_pos_all.ndim >= 3 or (eef_pos_all.ndim == 2 and eef_pos_all.shape[1] != 3)) and eef_pos_all.shape[0] > env_idx
+            else eef_pos_all
+        )
+        eef_pos = eef_pos_slice.reshape(-1, 3)[:2].astype(np.float64)
+        eef_quat_all = _np(merged["eef_quat"])
+        eef_quat_slice = (
+            eef_quat_all[env_idx]
+            if (eef_quat_all.ndim >= 3 or (eef_quat_all.ndim == 2 and eef_quat_all.shape[1] != 4)) and eef_quat_all.shape[0] > env_idx
+            else eef_quat_all
+        )
+        eef_quat_raw = eef_quat_slice.reshape(-1, 4)[:2]
         eef_quat_xyzw = sim_quat_raw_to_xyzw_np(eef_quat_raw).astype(np.float64)
         r_eef = [Rotation.from_quat(eef_quat_xyzw[i]).as_matrix() for i in range(2)]
 
         if "root_pose" in merged:
-            rp = _np(merged["root_pose"]).reshape(-1)[:7]
+            rp_all = _np(merged["root_pose"])
+            rp = (rp_all[env_idx] if rp_all.ndim >= 2 and rp_all.shape[0] > env_idx else rp_all).reshape(-1)[:7]
             root_pos = rp[:3].astype(np.float64)
             root_quat_xyzw = sim_quat_raw_to_xyzw_np(rp[3:7]).astype(np.float64)
         elif self._env is not None:
             unwrapped = getattr(self._env, "unwrapped", self._env)
             robot = unwrapped.scene["robot"]
-            rp_w = as_torch(robot.data.root_pose_w)[0].detach().cpu().numpy()
-            origin = unwrapped.scene.env_origins[0].detach().cpu().numpy()
+            rp_w = as_torch(robot.data.root_pose_w)[env_idx].detach().cpu().numpy()
+            origin = unwrapped.scene.env_origins[env_idx].detach().cpu().numpy()
             root_pos = (rp_w[:3] - origin[:3]).astype(np.float64)
             root_quat_xyzw = sim_quat_raw_to_xyzw_np(rp_w[3:7]).astype(np.float64)
         else:
@@ -349,31 +457,42 @@ class Stage2Gr00tPolicy(BasePolicy):
         r_root = Rotation.from_quat(root_quat_xyzw).as_matrix()
         return root_pos, r_root, eef_pos, r_eef
 
-    def _encode(self, observation: dict[str, Any]) -> dict[str, Any]:
+    def _encode(self, observation: dict[str, Any], env_idx: int = 0) -> dict[str, Any]:
         """Map an Isaac Lab obs dict onto GR00T ``state.*`` / ``video.*`` keys (with T=1 dim)."""
         merged = self._merge_obs(observation)
-        root_pos, r_root, eef_pos, r_eef = self._extract_frames(observation)
+        if self.state_source == "last_cmd" and self._last_cmd_state is not None and env_idx < self._last_cmd_state.shape[0]:
+            prev = self._last_cmd_state[env_idx]
+            out: dict[str, Any] = {
+                "state.left_arm": prev[0:9][None, :],
+                "state.right_arm": prev[9:18][None, :],
+                "state.left_hand": prev[18:19][None, :],
+                "state.right_hand": prev[19:20][None, :],
+            }
+        else:
+            root_pos, r_root, eef_pos, r_eef = self._extract_frames(observation, env_idx=env_idx)
 
-        left_xyz = (r_root.T @ (eef_pos[0] - root_pos)).astype(np.float32)
-        right_xyz = (r_root.T @ (eef_pos[1] - root_pos)).astype(np.float32)
-        r_left_tcp = (r_root.T @ r_eef[0]).astype(np.float32)
-        r_right_tcp = (r_root.T @ r_eef[1]).astype(np.float32)
+            left_xyz = (r_root.T @ (eef_pos[0] - root_pos)).astype(np.float32)
+            right_xyz = (r_root.T @ (eef_pos[1] - root_pos)).astype(np.float32)
+            r_left_tcp = (r_root.T @ r_eef[0]).astype(np.float32)
+            r_right_tcp = (r_root.T @ r_eef[1]).astype(np.float32)
 
-        if "gripper_pos" not in merged:
-            raise KeyError(f"obs missing gripper_pos; keys={sorted(merged.keys())}")
-        grip = (
-            merged["gripper_pos"].detach().cpu().numpy()
-            if torch.is_tensor(merged["gripper_pos"])
-            else np.asarray(merged["gripper_pos"])
-        )
-        grip = grip.reshape(-1)[:2].astype(np.float32)
+            if "gripper_pos" not in merged:
+                raise KeyError(f"obs missing gripper_pos; keys={sorted(merged.keys())}")
+            grip = (
+                merged["gripper_pos"].detach().cpu().numpy()
+                if torch.is_tensor(merged["gripper_pos"])
+                else np.asarray(merged["gripper_pos"])
+            )
+            grip = (grip[env_idx] if grip.ndim >= 2 and grip.shape[0] > env_idx else grip).reshape(-1)[:2].astype(np.float32)
+            if self.quantize_gripper_state:
+                grip = np.where(grip > self.gripper_close_threshold, 1.703, 0.0).astype(np.float32)
 
-        out: dict[str, Any] = {
-            "state.left_arm": np.concatenate([left_xyz, r_left_tcp[0], r_left_tcp[1]])[None, :],
-            "state.right_arm": np.concatenate([right_xyz, r_right_tcp[0], r_right_tcp[1]])[None, :],
-            "state.left_hand": grip[0:1][None, :],
-            "state.right_hand": grip[1:2][None, :],
-        }
+            out = {
+                "state.left_arm": np.concatenate([left_xyz, r_left_tcp[0], r_left_tcp[1]])[None, :],
+                "state.right_arm": np.concatenate([right_xyz, r_right_tcp[0], r_right_tcp[1]])[None, :],
+                "state.left_hand": grip[0:1][None, :],
+                "state.right_hand": grip[1:2][None, :],
+            }
 
         for cam_key, candidates in CAMERA_CANDIDATES.items():
             img_val = None
@@ -385,7 +504,7 @@ class Stage2Gr00tPolicy(BasePolicy):
                 raise KeyError(f"missing camera {cam_key} (tried {candidates}); keys={sorted(merged.keys())}")
             img = img_val.detach().cpu().numpy() if torch.is_tensor(img_val) else np.asarray(img_val)
             if img.ndim == 4:
-                img = img[0]
+                img = img[env_idx] if img.shape[0] > env_idx else img[0]
             if img.shape[0] in (3, 4) and img.shape[-1] not in (3, 4):
                 img = np.transpose(img, (1, 2, 0))
             if img.shape[-1] == 4:

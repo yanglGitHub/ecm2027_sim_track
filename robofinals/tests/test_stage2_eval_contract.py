@@ -374,6 +374,95 @@ class TestStage2EvalContract(unittest.TestCase):
         self.assertEqual(native["head_camera"].shape, (480, 640, 3))
         self.assertEqual(native["left_wrist_camera"].shape, (224, 224, 3))
 
+    def test_quantize_gripper_and_last_cmd_state_source(self):
+        policy, calls = _make_test_policy(chunk_len_30hz=16)
+        policy.quantize_gripper_state = True
+        policy.state_source = "last_cmd"
+        env = _make_fake_env(root_pos_w=(0.0, 0.0, 0.0), root_yaw=0.0, step_dt=0.02)
+        policy.set_env(env)
+
+        obs = {
+            "policy": {
+                "eef_pos": torch.zeros((2, 3), dtype=torch.float32),
+                "eef_quat": torch.tensor([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], dtype=torch.float32),
+                "gripper_pos": torch.tensor([0.35, 1.25], dtype=torch.float32),
+                "first_person_camera": np.zeros((64, 64, 3), dtype=np.uint8),
+                "left_hand_camera": np.zeros((64, 64, 3), dtype=np.uint8),
+                "right_hand_camera": np.zeros((64, 64, 3), dtype=np.uint8),
+            }
+        }
+        # First encode before any command uses quantized obs grippers (0.35 -> 0.0, 1.25 -> 1.703)
+        enc0 = policy._encode(obs)
+        self.assertAlmostEqual(float(enc0["state.left_hand"][0, 0]), 0.0, places=5)
+        self.assertAlmostEqual(float(enc0["state.right_hand"][0, 0]), 1.703, places=5)
+
+        fake_gr00t = SimpleNamespace()
+        fake_data = SimpleNamespace()
+        fake_utils = SimpleNamespace(
+            parse_observation_gr00t=lambda flat_obs, mod: {
+                "video": {k: flat_obs[f"video.{k}"][None, :] for k in mod["video"].modality_keys},
+                "state": {k: flat_obs[f"state.{k}"][None, :] for k in mod["state"].modality_keys},
+                "language": {k: [[flat_obs[k]]] for k in mod["language"].modality_keys},
+            }
+        )
+        fake_data.utils = fake_utils
+        fake_gr00t.data = fake_data
+        with patch.dict(
+            sys.modules,
+            {"gr00t": fake_gr00t, "gr00t.data": fake_data, "gr00t.data.utils": fake_utils},
+        ):
+            # Exhaust 27-step chunk from first inference, then trigger second inference
+            for _ in range(28):
+                _ = policy.get_action(obs)
+            self.assertEqual(len(calls), 2)
+            # Second inference must feed the last commanded state ([0.1, 0.2, 0.3], [0.4, -0.2, 0.5], 0.0, 1.703)
+            np.testing.assert_allclose(calls[1]["state"]["left_arm"][0, 0, :3], [0.1, 0.2, 0.3], atol=1e-5)
+            np.testing.assert_allclose(calls[1]["state"]["right_arm"][0, 0, :3], [0.4, -0.2, 0.5], atol=1e-5)
+            self.assertAlmostEqual(float(calls[1]["state"]["left_hand"][0, 0, 0]), 0.0, places=5)
+            self.assertAlmostEqual(float(calls[1]["state"]["right_hand"][0, 0, 0]), 1.703, places=5)
+
+        policy.reset_model()
+        self.assertIsNone(policy._last_cmd_state)
+
+    def test_replay_24d_policy_from_parquet_800_steps(self):
+        import tempfile
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from policy.replay_24d_policy import Replay24DPolicy
+
+        # Build a synthetic 24-D GR00T episode parquet (500 frames @ 30 Hz -> ~833 steps @ 50 Hz)
+        n_frames = 500
+        mats = Rotation.from_euler("z", np.linspace(0.0, 0.5, n_frames)[:, None]).as_matrix()
+        rot6d = mats[:, :2, :].reshape(n_frames, 6).astype(np.float32)
+        act24 = np.zeros((n_frames, 24), dtype=np.float32)
+        act24[:, 0:3] = [0.2, 0.1, 1.0]
+        act24[:, 3:9] = rot6d
+        act24[:, 9:12] = [0.3, -0.2, 1.1]
+        act24[:, 12:18] = rot6d
+        act24[250:, 18:20] = 1.703
+        act24[:, 20:24] = 0.15
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_path = os.path.join(tmp, "ep0.parquet")
+            tbl = pa.table(
+                {"action": pa.FixedSizeListArray.from_arrays(pa.array(act24.reshape(-1), type=pa.float32()), 24)}
+            )
+            pq.write_table(tbl, pq_path)
+
+            policy = Replay24DPolicy({"replay_parquet": pq_path, "dataset_fps": 30.0})
+            env = _make_fake_env(root_pos_w=(0.0, 0.0, 0.0), root_yaw=0.0, step_dt=0.02)
+            policy.set_env(env)
+            policy.reset_model()
+
+            for step in range(800):
+                a = policy.get_action(None)
+                self.assertEqual(tuple(a.shape), (1, 19))
+                self.assertTrue(torch.isfinite(a).all())
+                if step == 0:
+                    self.assertEqual(float(a[0, 14]), 1.0)
+                if step == 799:
+                    self.assertEqual(float(a[0, 14]), -1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

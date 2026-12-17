@@ -114,6 +114,16 @@ def parse_args():
     p.add_argument("--episodes", type=int, default=0, help="Override test_num")
     p.add_argument("--record-video", action="store_true", default=False)
     p.add_argument("--video-dir", default=None, help="Directory for 3-view rollout MP4s")
+    p.add_argument("--video-stride", type=int, default=2, help="Capture every Nth step for MP4 video (default 2)")
+    p.add_argument("--num-envs", type=int, default=0, help="Override env_cfg.num_envs (default 1)")
+    p.add_argument("--execution-horizon", type=int, default=0, help="Override policy execution_horizon (e.g. 8 or 16)")
+    p.add_argument("--gripper-close-threshold", type=float, default=-1.0, help="Override gripper_close_threshold (>=0)")
+    p.add_argument(
+        "--compile-policy",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable torch.compile on VLM backbone and DiT action head (default False)",
+    )
     p.add_argument(
         "--dump-stills",
         action="store_true",
@@ -134,52 +144,13 @@ def _to_np_vec3(pos: Any) -> np.ndarray:
     return np.asarray(arr, dtype=np.float64).reshape(-1, 3)[0]
 
 
-def _extract_rgb_views(obs: dict[str, Any], target_h: int = 224) -> np.ndarray | None:
-    """Build one target_h x (sum of aspect-kept widths) x 3 uint8 frame.
-
-    The three cameras have different native sizes (head 640x480, wrists 224x224).
-    Each view is scaled to a common height **preserving its aspect ratio** and then
-    concatenated.  Row-subsampling the head view instead (the old behaviour) squashed
-    640x480 into 640x224, i.e. a 2.14x vertical distortion.
-    """
-    from policy.stage2_gr00t_policy import CAMERA_CANDIDATES, Stage2Gr00tPolicy
-
-    merged = Stage2Gr00tPolicy._merge_obs(obs) if isinstance(obs, dict) else {}
-    imgs = []
-    for cam_key in ("head_camera", "left_wrist_camera", "right_wrist_camera"):
-        val = None
-        for cand in CAMERA_CANDIDATES[cam_key]:
-            if cand in merged and merged[cand] is not None:
-                val = merged[cand]
-                break
-        if val is None:
-            return None
-        arr = val.detach().cpu().numpy() if hasattr(val, "detach") else np.asarray(val)
-        if arr.ndim == 4:
-            arr = arr[0]
-        if arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
-            arr = np.transpose(arr, (1, 2, 0))
-        if arr.shape[-1] == 4:
-            arr = arr[..., :3]
-        if arr.dtype != np.uint8:
-            arr = np.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np.uint8)
-        imgs.append(arr)
-
-    import cv2
-
-    resized = []
-    for im in imgs:
-        h, w = im.shape[:2]
-        if h != target_h:
-            new_w = max(1, int(round(w * target_h / h)))
-            interp = cv2.INTER_AREA if h > target_h else cv2.INTER_CUBIC
-            im = cv2.resize(im, (new_w, target_h), interpolation=interp)
-        resized.append(im)
-    return np.concatenate(resized, axis=1)
+def _to_np_vec3_batch(pos: Any, num_envs: int) -> np.ndarray:
+    arr = pos.detach().cpu().numpy() if hasattr(pos, "detach") else np.asarray(pos)
+    return np.asarray(arr, dtype=np.float64).reshape(num_envs, 3)
 
 
-def _split_views(obs: dict[str, Any]) -> dict[str, np.ndarray]:
-    """Return the three camera views at their **native** resolution (for stills)."""
+def _split_views(obs: dict[str, Any], env_idx: int = 0) -> dict[str, np.ndarray]:
+    """Return the three camera views at their **native** resolution for env_idx."""
     from policy.stage2_gr00t_policy import CAMERA_CANDIDATES, Stage2Gr00tPolicy
 
     merged = Stage2Gr00tPolicy._merge_obs(obs) if isinstance(obs, dict) else {}
@@ -194,7 +165,7 @@ def _split_views(obs: dict[str, Any]) -> dict[str, np.ndarray]:
             continue
         arr = val.detach().cpu().numpy() if hasattr(val, "detach") else np.asarray(val)
         if arr.ndim == 4:
-            arr = arr[0]
+            arr = arr[env_idx] if arr.shape[0] > env_idx else arr[0]
         if arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
             arr = np.transpose(arr, (1, 2, 0))
         if arr.shape[-1] == 4:
@@ -203,6 +174,25 @@ def _split_views(obs: dict[str, Any]) -> dict[str, np.ndarray]:
             arr = np.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np.uint8)
         out[cam_key] = np.ascontiguousarray(arr)
     return out
+
+
+def _extract_rgb_views(obs: dict[str, Any], target_h: int = 224, env_idx: int = 0) -> np.ndarray | None:
+    """Build one target_h x (sum of aspect-kept widths) x 3 uint8 frame for env_idx."""
+    views = _split_views(obs, env_idx=env_idx)
+    if len(views) < 3:
+        return None
+    import cv2
+
+    resized = []
+    for cam_key in ("head_camera", "left_wrist_camera", "right_wrist_camera"):
+        im = views[cam_key]
+        h, w = im.shape[:2]
+        if h != target_h:
+            new_w = max(1, int(round(w * target_h / h)))
+            interp = cv2.INTER_AREA if h > target_h else cv2.INTER_CUBIC
+            im = cv2.resize(im, (new_w, target_h), interpolation=interp)
+        resized.append(im)
+    return np.concatenate(resized, axis=1)
 
 
 def _write_mp4(path: Path, frames: list[np.ndarray], fps: float = 25.0) -> None:
@@ -234,6 +224,7 @@ class Stage2Scorer:
     def __init__(self, task, env, step_dt: float | None = None):
         self.task = task
         self.env = env
+        self.num_envs = int(getattr(env, "num_envs", 1))
         unwrapped = getattr(env, "unwrapped", env)
         inferred_dt = float(getattr(task, "_step_dt", 0.0) or getattr(unwrapped, "step_dt", 0.0) or 0.02)
         self.step_dt = float(step_dt if step_dt is not None else inferred_dt)
@@ -243,66 +234,91 @@ class Stage2Scorer:
         self.reset()
 
     def reset(self) -> None:
+        n = self.num_envs
         self._old_part_ref: np.ndarray | None = None
         self._prev_pos: np.ndarray | None = None
-        self._in_box_hold_s: float = 0.0
-        self.p2_part_lifted: bool = False
-        self.p3_in_box_any: bool = False
-        self.p3_part_in_box_stable: bool = False
-        self.max_lift_m: float = 0.0
-        self.min_box_dist_m: float | None = None
-        self.final_box_dist_m: float | None = None
+        self._in_box_hold_s = np.zeros(n, dtype=np.float64)
+        self._p2 = np.zeros(n, dtype=bool)
+        self._p3_any = np.zeros(n, dtype=bool)
+        self._p3_stable = np.zeros(n, dtype=bool)
+        self._max_lift = np.zeros(n, dtype=np.float64)
+        self._min_box_dist: list[float | None] = [None] * n
+        self._final_box_dist: list[float | None] = [None] * n
+
+    @property
+    def p2_part_lifted(self) -> bool:
+        return bool(self._p2[0])
+
+    @property
+    def p3_in_box_any(self) -> bool:
+        return bool(self._p3_any[0])
+
+    @property
+    def p3_part_in_box_stable(self) -> bool:
+        return bool(self._p3_stable[0])
+
+    @property
+    def max_lift_m(self) -> float:
+        return float(self._max_lift[0])
+
+    @property
+    def min_box_dist_m(self) -> float | None:
+        return self._min_box_dist[0]
+
+    @property
+    def final_box_dist_m(self) -> float | None:
+        return self._final_box_dist[0]
 
     def latch_reference(self) -> None:
         old_pos_raw = self.task._asset_pos_w(self.env, "Chamber002")
-        old_pos = _to_np_vec3(old_pos_raw)
+        old_pos = _to_np_vec3_batch(old_pos_raw, self.num_envs)
         self._old_part_ref = old_pos.copy()
         self._prev_pos = old_pos.copy()
-        self._in_box_hold_s = 0.0
+        self._in_box_hold_s.fill(0.0)
 
     def __call__(self) -> tuple[bool, bool] | None:
         old_pos_raw = self.task._asset_pos_w(self.env, "Chamber002")
-        old_pos = _to_np_vec3(old_pos_raw)
+        old_pos = _to_np_vec3_batch(old_pos_raw, self.num_envs)
         if self._old_part_ref is None:
             self.latch_reference()
             return None
 
-        lift_m = float(old_pos[2] - self._old_part_ref[2])
-        if lift_m > self.max_lift_m:
-            self.max_lift_m = lift_m
-        lifted_now = bool(lift_m >= self.lift_height_m)
-        self.p2_part_lifted = self.p2_part_lifted or lifted_now
+        lift_m = old_pos[:, 2] - self._old_part_ref[:, 2]
+        self._max_lift = np.maximum(self._max_lift, lift_m)
+        lifted_now = lift_m >= self.lift_height_m
+        self._p2 |= lifted_now
 
-        in_box_now = bool(self.task._part_inside_box(self.env, old_pos_raw)[0])
-        self.p3_in_box_any = self.p3_in_box_any or in_box_now
+        in_box_raw = self.task._part_inside_box(self.env, old_pos_raw)
+        in_box_arr = np.asarray(in_box_raw.detach().cpu().numpy() if hasattr(in_box_raw, "detach") else in_box_raw, dtype=bool).reshape(self.num_envs)
+        self._p3_any |= in_box_arr
 
         if self._prev_pos is not None and self.step_dt > 0.0:
-            speed = float(np.linalg.norm(old_pos - self._prev_pos) / self.step_dt)
+            speeds = np.linalg.norm(old_pos - self._prev_pos, axis=1) / self.step_dt
         else:
-            speed = 0.0
-        still_now = bool(speed <= self.stable_lin_vel)
+            speeds = np.zeros(self.num_envs, dtype=np.float64)
+        still_arr = speeds <= self.stable_lin_vel
 
-        if in_box_now and still_now:
-            self._in_box_hold_s += self.step_dt
-        else:
-            self._in_box_hold_s = 0.0
-
-        stable_now = bool(
-            in_box_now and still_now and self._in_box_hold_s >= (self.stable_duration_s - 1e-9)
-        )
-        self.p3_part_in_box_stable = self.p3_part_in_box_stable or stable_now
+        for i in range(self.num_envs):
+            if in_box_arr[i] and still_arr[i]:
+                self._in_box_hold_s[i] += self.step_dt
+            else:
+                self._in_box_hold_s[i] = 0.0
+            if in_box_arr[i] and still_arr[i] and self._in_box_hold_s[i] >= (self.stable_duration_s - 1e-9):
+                self._p3_stable[i] = True
         self._prev_pos = old_pos.copy()
 
         if hasattr(self.task, "_box_geometry"):
             try:
                 cx, cy, _half, _rim_z = self.task._box_geometry()
-                dist = float(np.linalg.norm(old_pos[:2] - np.array([float(cx), float(cy)], dtype=np.float64)))
-                self.final_box_dist_m = dist
-                self.min_box_dist_m = dist if self.min_box_dist_m is None else min(self.min_box_dist_m, dist)
+                center = np.array([float(cx), float(cy)], dtype=np.float64)
+                for i in range(self.num_envs):
+                    dist = float(np.linalg.norm(old_pos[i, :2] - center))
+                    self._final_box_dist[i] = dist
+                    self._min_box_dist[i] = dist if self._min_box_dist[i] is None else min(self._min_box_dist[i], dist)
             except Exception:
                 pass
 
-        return lifted_now, stable_now
+        return bool(lifted_now[0]), bool(self._p3_stable[0])
 
 
 def main():
@@ -327,8 +343,17 @@ def main():
             cfg[key] = _expand(cfg[key])
     policy_device = args.device or str(cfg.get("device", "cuda:0"))
     cfg["device"] = policy_device
+    cfg["compile_policy"] = bool(args.compile_policy)
+    if args.execution_horizon > 0:
+        cfg["execution_horizon"] = int(args.execution_horizon)
+    if args.gripper_close_threshold >= 0.0:
+        cfg["gripper_close_threshold"] = float(args.gripper_close_threshold)
 
     env_cfg = dict(cfg.get("env_cfg") or {})
+    if args.num_envs > 0:
+        env_cfg["num_envs"] = int(args.num_envs)
+    num_envs = max(1, int(env_cfg.get("num_envs", 1)))
+    env_cfg["num_envs"] = num_envs
     if "layout" in env_cfg:
         env_cfg["layout"] = _expand(env_cfg["layout"])
 
@@ -404,7 +429,7 @@ def main():
     defaults = {
         "scene_backend": "local", "task_backend": "local", "device": env_device,
         "robot_scale": 1.0, "first_person_view": False, "disable_fabric": False,
-        "num_envs": 1, "usd_simplify": False, "video": False, "for_rl": False,
+        "num_envs": num_envs, "usd_simplify": False, "video": False, "for_rl": False,
         "variant": "Visual", "concatenate_terms": False, "distributed": False,
         "physics_backend": None, "seed": 42, "sources": None, "object_projects": None,
         "execute_mode": "eval", "replay_cfgs": {"add_camera_to_observation": True},
@@ -485,8 +510,15 @@ def main():
 
     records = []
     import torch
+    from concurrent.futures import ThreadPoolExecutor
 
-    for ep in range(episodes):
+    video_stride = max(1, int(args.video_stride))
+    video_fps = 25.0 / video_stride
+    video_executor = ThreadPoolExecutor(max_workers=1) if args.record_video else None
+    video_futures = []
+
+    for round_start in range(0, episodes, num_envs):
+        active_n = min(num_envs, episodes - round_start)
         obs, _ = env.reset()
         scorer.reset()
         if hasattr(policy, "reset_model"):
@@ -549,19 +581,21 @@ def main():
                     obs, _, _, _, _ = env.step(hold)
 
         scorer.latch_reference()
-        lid_norm_init = None
+        lid_norm_inits: list[float | None] = [None] * active_n
         if hasattr(task, "_lid_state"):
             try:
                 lid_norm_t, _ = task._lid_state(env)
-                lid_norm_init = float(lid_norm_t[0])
+                for i in range(active_n):
+                    lid_norm_inits[i] = float(lid_norm_t[i])
             except Exception:
-                lid_norm_init = None
+                pass
 
-        video_frames: list[np.ndarray] = []
+        video_frames_list: list[list[np.ndarray]] = [[] for _ in range(active_n)]
         if args.record_video:
-            first_frame = _extract_rgb_views(obs)
-            if first_frame is not None:
-                video_frames.append(first_frame)
+            for i in range(active_n):
+                first_frame = _extract_rgb_views(obs, env_idx=i)
+                if first_frame is not None:
+                    video_frames_list[i].append(first_frame)
 
         def _dump_stills(tag: str) -> None:
             """Save native-resolution PNGs (no resampling) for the three cameras."""
@@ -570,61 +604,75 @@ def main():
             try:
                 import cv2
 
-                views = _split_views(obs)
-                for cam, img in views.items():
-                    cv2.imwrite(
-                        str(stills_dir / f"ep{ep:03d}_{tag}_{cam}.png"),
-                        cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
-                    )
+                for i in range(active_n):
+                    ep_id = round_start + i
+                    views = _split_views(obs, env_idx=i)
+                    for cam, img in views.items():
+                        cv2.imwrite(
+                            str(stills_dir / f"ep{ep_id:03d}_{tag}_{cam}.png"),
+                            cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+                        )
             except Exception as exc:  # never let stills break the rollout
                 print(f"[stage2_eval] stills failed at {tag}: {exc}")
 
         if args.dump_stills:
             _dump_stills("s0000")
 
-        steps_used = 0
+        done_mask = [False] * active_n
+        steps_used = [0] * active_n
         for t in range(horizon):
             action = policy.get_action(obs)
             obs, _, terminated, truncated, _ = env.step(action)
-            steps_used = t + 1
             scorer()
-            if args.record_video:
-                frame = _extract_rgb_views(obs)
-                if frame is not None:
-                    video_frames.append(frame)
-            if args.dump_stills and steps_used % max(1, args.stills_every) == 0:
-                _dump_stills(f"s{steps_used:04d}")
-            if scorer.p3_part_in_box_stable:
-                break
-            term_flag = bool(terminated[0]) if hasattr(terminated, "__len__") else bool(terminated)
-            trunc_flag = bool(truncated[0]) if hasattr(truncated, "__len__") else bool(truncated)
-            if term_flag or trunc_flag:
+            step_num = t + 1
+            for i in range(active_n):
+                if not done_mask[i]:
+                    steps_used[i] = step_num
+                    if args.record_video and (step_num % video_stride == 0):
+                        frame = _extract_rgb_views(obs, env_idx=i)
+                        if frame is not None:
+                            video_frames_list[i].append(frame)
+                    term_i = bool(terminated[i]) if hasattr(terminated, "__len__") else bool(terminated)
+                    trunc_i = bool(truncated[i]) if hasattr(truncated, "__len__") else bool(truncated)
+                    if bool(scorer._p3_stable[i]) or term_i or trunc_i:
+                        done_mask[i] = True
+            if args.dump_stills and step_num % max(1, args.stills_every) == 0:
+                _dump_stills(f"s{step_num:04d}")
+            if all(done_mask):
                 break
 
         if args.dump_stills:
-            _dump_stills(f"s{steps_used:04d}_final")
+            _dump_stills(f"s{max(steps_used):04d}_final")
 
-        if args.record_video and video_frames:
-            _write_mp4(video_dir / f"ep_{ep:03d}.mp4", video_frames, fps=25.0)
+        for i in range(active_n):
+            ep_id = round_start + i
+            if args.record_video and video_frames_list[i] and video_executor is not None:
+                video_futures.append(
+                    video_executor.submit(_write_mp4, video_dir / f"ep_{ep_id:03d}.mp4", video_frames_list[i], video_fps)
+                )
+            rec = {
+                "episode": ep_id,
+                "lid_norm_init": lid_norm_inits[i],
+                "p2_part_lifted": bool(scorer._p2[i]),
+                "p3_in_box_any": bool(scorer._p3_any[i]),
+                "p3_part_in_box_stable": bool(scorer._p3_stable[i]),
+                "max_lift_m": round(float(scorer._max_lift[i]), 4),
+                "min_box_dist_m": round(scorer._min_box_dist[i], 4) if scorer._min_box_dist[i] is not None else None,
+                "final_box_dist_m": round(scorer._final_box_dist[i], 4) if scorer._final_box_dist[i] is not None else None,
+                "steps_used": steps_used[i],
+            }
+            records.append(rec)
+            print(
+                f"[stage2_eval] ep{ep_id}: lid={lid_norm_inits[i]} p2={rec['p2_part_lifted']} "
+                f"p3_any={rec['p3_in_box_any']} p3={rec['p3_part_in_box_stable']} "
+                f"max_lift={rec['max_lift_m']:.3f}m steps={rec['steps_used']}",
+                flush=True,
+            )
 
-        rec = {
-            "episode": ep,
-            "lid_norm_init": lid_norm_init,
-            "p2_part_lifted": scorer.p2_part_lifted,
-            "p3_in_box_any": scorer.p3_in_box_any,
-            "p3_part_in_box_stable": scorer.p3_part_in_box_stable,
-            "max_lift_m": round(scorer.max_lift_m, 4),
-            "min_box_dist_m": round(scorer.min_box_dist_m, 4) if scorer.min_box_dist_m is not None else None,
-            "final_box_dist_m": round(scorer.final_box_dist_m, 4) if scorer.final_box_dist_m is not None else None,
-            "steps_used": steps_used,
-        }
-        records.append(rec)
-        print(
-            f"[stage2_eval] ep{ep}: lid={lid_norm_init} p2={scorer.p2_part_lifted} "
-            f"p3_any={scorer.p3_in_box_any} p3={scorer.p3_part_in_box_stable} "
-            f"max_lift={scorer.max_lift_m:.3f}m steps={steps_used}",
-            flush=True,
-        )
+    if video_executor is not None:
+        for fut in video_futures:
+            fut.result()
+        video_executor.shutdown(wait=True)
 
     n = max(1, len(records))
     summary = {
