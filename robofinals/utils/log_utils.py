@@ -560,6 +560,17 @@ def get_camera_metadata(obs_cameras):
     return metadata
 
 
+def _cfg_is(term_cfg, mdp, class_name):
+    """Safely test ``term_cfg`` against ``mdp.<class_name>``.
+
+    LOCAL WINDOWS PATCH: optional action terms (G1/Pink/X7S) need deps that are
+    not installed here; ``getattr`` now degrades gracefully. Avoid evaluating
+    ``type(cfg) is mdp.XxxCfg`` for classes that cannot be imported.
+    """
+    cls = getattr(mdp, class_name, None)
+    return cls is not None and isinstance(term_cfg, cls)
+
+
 def get_action_space_def(env):
     from robofinals.utils.usd_utils import OpenUsd as usd
     import robofinals.core.mdp as mdp
@@ -595,7 +606,7 @@ def get_action_space_def(env):
         term_info["action_type"] = term.__class__.__name__
         term_info["root_name"] = root_name
         term_info["clip"] = term.cfg.clip
-        if type(term.cfg) is mdp.DifferentialInverseKinematicsActionCfg:
+        if _cfg_is(term.cfg, mdp, 'DifferentialInverseKinematicsActionCfg'):
             term_info["eef_link_name"] = term.cfg.body_name
             term_info["eef_offset"] = term.cfg.body_offset.to_dict()
             term_info["command_type"] = term.cfg.controller.command_type
@@ -607,30 +618,30 @@ def get_action_space_def(env):
                 term_info["scale"] = term._scale.cpu().tolist()
             else:
                 term_info["scale"] = term._scale
-        elif type(term.cfg) is mdp.BinaryJointPositionActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'BinaryJointPositionActionCfg'):
             term_info["open_command"] = term._open_command.tolist()
             term_info["close_command"] = term._close_command.tolist()
-        elif type(term.cfg) is mdp.RelativeJointPositionActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'RelativeJointPositionActionCfg'):
             term_info["scale"] = term.cfg.scale
             term_info["offset"] = term.cfg.offset
             term_info["use_zero_offset"] = term.cfg.use_zero_offset
-        elif type(term.cfg) is mdp.JointPositionActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'JointPositionActionCfg'):
             term_info["scale"] = term.cfg.scale
             term_info["offset"] = term.cfg.offset
             term_info["use_default_offset"] = term.cfg.use_default_offset
-        elif type(term.cfg) is mdp.G1ActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'G1ActionCfg'):
             term_info["preserve_order"] = term.cfg.preserve_order
             term_info["applied_joint_names"] = term.cfg.joint_names
             left_eef_link_name = "left_wrist_yaw_link"
             right_eef_link_name = "right_wrist_yaw_link"
             term_info["action_content"] = [f"{left_eef_link_name}_{i}" for i in ['x', 'y', 'z', 'qw', 'qx', 'qy', 'qz']] + \
                                           [f"{right_eef_link_name}_{i}" for i in ['x', 'y', 'z', 'qw', 'qx', 'qy', 'qz']]
-        elif type(term.cfg) is mdp.DexRetargetingActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'DexRetargetingActionCfg'):
             finger_names = term.finger_names
             term_info["action_content"] = [f"{finger_name}_{i}" for finger_name in finger_names for i in ['x', 'y', 'z']]
-        elif type(term.cfg) is mdp.JointPositionMapActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'JointPositionMapActionCfg'):
             term_info["action_content"] = ["open_degree"]
-        elif type(term.cfg) is mdp.G1DecoupledWBCActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'G1DecoupledWBCActionCfg'):
             left_eef_link_name = "left_wrist_yaw_link"
             right_eef_link_name = "right_wrist_yaw_link"
             term_info["action_content"] = ["left_hand_state", "right_hand_state"] + \
@@ -639,7 +650,7 @@ def get_action_space_def(env):
                                           ["navigate_vel_x", "navigate_vel_y", "navigate_vel_z"] + \
                                           ["base_height_cmd"] + \
                                           ["torso_ori_roll", "torso_ori_pitch", "torso_ori_yaw"]
-        elif type(term.cfg) is mdp.LegPositionActionCfg:
+        elif _cfg_is(term.cfg, mdp, 'LegPositionActionCfg'):
             term_info["action_content"] = {
                 "squt_mode": ["height_cmd", "unused", "unused", "mode_switch"],
                 "loco_mode": ["fb_vel", "lr_vel", "turning_vel", "mode_switch"],
@@ -661,3 +672,4 @@ def copy_dict_for_json(orig_dict):
         else:
             new_dict[k] = v
     return new_dict
+
